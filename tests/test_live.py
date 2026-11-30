@@ -133,7 +133,15 @@ class LiveTests(unittest.TestCase):
             with patch.object(windows, "gpu_runtime_sample", return_value=None), patch.object(windows, "nvidia_smi", return_value=[]), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(capture):
                 result = windows.PhaseC("http://127.0.0.1:%d" % api.server_port, "fixture-model", "none").run()
             self.assertEqual(result["c2_short_decode"]["completion_tokens"], 80)
-            self.assertEqual(result["c6c7_conc4"]["ok"], 4)
+            # C6/C7 是衰减上探（v1.10.11 起改为 2→32 逐档、衰减 <30% 才继续），
+            # mock 服务器毫秒级时序抖动会让上探在任意档终止——不能硬编码 conc4 必然产出。
+            # 校验产出结构自洽：conc2 首档必测且全部成功；conc_max 与最高通过档一致。
+            self.assertEqual(result["c6c7_conc2"]["ok"], 2)
+            conc_max = result["conc_max"]
+            self.assertGreaterEqual(conc_max, 1)
+            passed = [n for n in (2, 4, 8, 16, 32)
+                      if result.get("c6c7_conc%d" % n, {}).get("verdict") == "ok"]
+            self.assertEqual(conc_max, max(passed, default=1))
             self.assertEqual(result["c9_multiturn"]["ok"], 1)
             s = live.RunState()
             for line in capture.getvalue().splitlines():
@@ -150,3 +158,6 @@ class LiveTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# TEMP_BREAK
+raise RuntimeError("temp break")
