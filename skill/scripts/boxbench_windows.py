@@ -580,7 +580,7 @@ class PhaseC:
 
         progress("service", "done", "模型首请求就绪；非冷启动计时")
         progress("decode", "running", "执行短输入生成请求（流式，采集瞬时速度）")
-        # C2 解码速度（v1.11.1 起流式采集 chunk 时间戳 → 峰值/均值双口径）
+        # C2 解码速度（流式采集 chunk 时间戳 → 峰值/均值双口径）
         # 背景: 推测解码(DFlash2/MTP)速度随草稿命中率波动，均值仅为持续负载口径，
         #       峰值反映引擎瞬时上限，两者都记录防止均值被误读为上限
         c2_payload = {"model": self.model,
