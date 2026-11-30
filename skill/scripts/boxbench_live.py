@@ -180,7 +180,7 @@ def make_server(state, port):
 
 
 def replay_run(state, journal, stop, speed=1.0):
-    """按真实时间轴回放 journal 中的事件流（v1.11.0 新增）。
+    """按真实时间轴回放 journal 中的事件流（回放功能）。
     背景：collect 单模型全程约 1 分钟，用户浏览器打开晚只能看到最终静态画面，
     看起来"没有变化"。回放模式让用户随时重看完整过程。
     journal 每行: {"time": <unix秒>, <event>}；事件间隔按 speed 倍速压缩（≤2s/事件）。"""
