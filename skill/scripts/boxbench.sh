@@ -43,7 +43,7 @@ log() {
   echo "[$ts] [boxbench] $*" | tee -a "$RUNLOG" >&2
 }
 
-# ---------- 版本自检 (后台异步, 24h 缓存, 失败静默; v1.11.0) ----------
+# ---------- 版本自检 (后台异步, 24h 缓存, 失败静默) ----------
 # 目的: 设备端跑的是旧版脚本时给 Agent 提示。设计原则: 永不阻塞、永不报错打断测试。
 # 缓存: /tmp/.boxbench_vercheck, 86400s 内直接复用结果; BOXBENCH_SKIP_VERCHECK=1 跳过。
 version_check_bg() {
