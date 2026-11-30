@@ -141,15 +141,27 @@ if [[ "$MODE" == "--check" ]]; then
   exit 0
 fi
 
+# ---- 发前置检查：单测必须通过（1.10.22 事故：未跑测试未 bump 即提交） ----
+BOXBENCH_SKIP_TEST=0; [[ "${3:-}" == "--force" || "${FORCE_RELEASE:-}" == 1 ]] && BOXBENCH_SKIP_TEST=1
+if [[ "$BOXBENCH_SKIP_TEST" == 0 ]] && [[ -f "${ROOT}/tests/test_live.py" ]]; then
+  echo "🧪 发前置检查: tests/test_live.py ..."
+  if ! PYOUT="$(cd "${ROOT}" && python3 tests/test_live.py 2>&1)"; then
+    echo "$PYOUT" | tail -15
+    { echo "❌ 单测未通过，发布终止。修复后重跑 ./release.sh"; exit 1; }
+  fi
+  echo "✅ 单测通过: $(echo "$PYOUT" | grep -o 'Ran [0-9]* tests' | head -1)"
+fi
+
 NEW_VER="${2:-}"
 [[ -z "$NEW_VER" || "$NEW_VER" == --* ]] && NEW_VER="$(echo "$LV" | awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}')"
 
-# 强制重发同一版本（FORCE=1 或第三参 --force）：不 bump、不追加占位，只同步差异文件
+# 强制重发同一版本（FORCE_RELEASE=1 或第三参 --force）：不 bump、不追加占位，只同步差异文件
+# 注意：不要用 FORCE 这个泛化变量名——宿主环境可能带 FORCE 系列变量导致误触强制同步（2026-11-17 实际踩坑）
 FORCE_SYNC=0
-[[ "${3:-}" == "--force" || "${FORCE:-}" == 1 ]] && FORCE_SYNC=1
+[[ "${3:-}" == "--force" || "${FORCE_RELEASE:-}" == 1 ]] && FORCE_SYNC=1
 
 if [[ "$FORCE_SYNC" == 0 && "$NEW_VER" == "$LV" ]]; then
-  { echo "⚠️  新版本号与本地相同（${LV}），强制同步请用: FORCE=1 ./release.sh ${NEW_VER}"; exit 1; }
+  { echo "⚠️  新版本号与本地相同（${LV}），强制同步请用: FORCE_RELEASE=1 ./release.sh ${NEW_VER}"; exit 1; }
 fi
 
 echo "发布版本: v${LV} -> v${NEW_VER}$([[ "$FORCE_SYNC" == 1 ]] && echo '（强制同步，不 bump）')"
