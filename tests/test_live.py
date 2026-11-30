@@ -158,6 +158,3 @@ class LiveTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-# TEMP_BREAK
-raise RuntimeError("temp break")
