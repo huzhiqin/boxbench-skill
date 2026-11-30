@@ -112,11 +112,11 @@ border-radius:999px;padding:1px 12px;font-size:12.5px;font-weight:700}
 def esc(x): return H.escape(str(x if x is not None else ""))
 
 def infer_model_name(m):
-    """从模型记录自动反解可读模型名（--model 未给出时的兜底，v1.11.0 起）。
+    """从模型记录自动反解可读模型名（--model 未给出时的兜底）。
     优先级: weight 名称清洗 > 权重文件名去扩展 > path 基名。
     例: HiModel_xh2_qwen3.6-35b-a3b_w4a8_256_256k_b1_1chip_2cores_v1.5.0_20260824.gguf
         → Qwen3.6-35B-A3B(W4A8)（量化段之前的权重名段，连字符转空格后按词首大写）。
-    v1.11.1: 补充 engine.model_path / engine.model_file 来源（Strata 等引擎
+    另补充 engine.model_path / engine.model_file 来源（Strata 等引擎
     启动命令行无 -m 参数、模型路径记录在 engine 段的场景）。"""
     import re as _re
     eng = m.get("engine") or {}
@@ -483,7 +483,7 @@ def render_model_tests(c, mname):
                 tps = int(c2["reply_len"]) / float(c2["wall_s"]); tps_src = "est"
         except Exception: pass
     est_tps = tps
-    # 峰值/均值双口径 (v1.11.1 起): 采集端流式 chunk 计时实测; 旧数据无此字段优雅降级
+    # 峰值/均值双口径: 采集端流式 chunk 计时实测; 旧数据无此字段优雅降级
     # 注意: est_tps(usage 口径)本身就是持续均值, KPI 卡不得再标"最快"误导为峰值
     spd_peak = c2.get("speed_peak_tps")
     spd_mean = c2.get("speed_mean_tps")
@@ -782,7 +782,7 @@ def main():
         chart_script = f"<script>{_chart_js}</script>"
     else:
         chart_script = '<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>'
-    # v1.11.1: 摘要与 KPI 卡区分峰值/均值 — est_tps 是持续均值口径,
+    # 摘要与 KPI 卡区分峰值/均值 — est_tps 是持续均值口径,
     # 不得标"最快"误导（推测解码引擎峰值可达均值 1.3~2 倍, 用户实测 46 vs 36 教训）
     _pk = main_stats.get('spd_peak')
     _pk_txt = (f"；峰值（1s 窗口瞬时最大）<b>{_pk:.1f} tok/s</b>"
@@ -895,7 +895,7 @@ def main():
 <tr><td><b>运行配置</b></td>{''.join(f'<td class="c"><span style="font-size:12px">{esc(cfg_line(r[3]))}</span></td>' for r in rendered)}</tr>
 <tr><td><b>加载耗时 C1</b></td>{''.join(f'<td class="c">{esc(str(r[2]["load_s"]) + "s") if r[2]["load_s"] else "—"}</td>' for r in rendered)}</tr>
 <tr><td><b>解码速度 C2</b></td>"""
-        # 解码行加高亮最优；v1.11.1 起带峰值/均值双口径（旧数据无峰值则只显均值）
+        # 解码行加高亮最优；带峰值/均值双口径（旧数据无峰值则只显均值）
         best_tps = max((r[2]["est_tps"] for r in rendered), default=0)
         for r in rendered:
             _sp = r[2].get("spd_peak")
