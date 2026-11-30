@@ -382,16 +382,21 @@ All notable changes to BoxBench Skill will be documented in this file.
 - **D5 档位门槛 64GB→62GB（用户反馈驱动）**：BIOS carve-out/系统占用会让 64GB 统一内存报成 60~63GB（百应 AI Max 395 实测 63GB 被误判 D4），62GB 即判 D5；boxbench_windows.py + boxbench.sh 双端同步修改，回归 9 用例通过
 - **D5 定位文案修正**：渲染器 TIER_DESC 与 HARDWARE_MODEL_MATRIX.md 从"70B 级/70B~80B"扩为"70B~125B 级"——Qwen3.8-Flash-Next 实为 125B-A6B 大 MoE，三值量化 Gyro-S 58GB 属 M5 区间（文档 M5 行同步补充低比特 MoE 体积说明），D5 模型清单补 Flash-Next IQ3_S/Gyro-S 实测条目
 
-## [1.10.21] - 2026-11-27
+## [1.10.22] - 2026-11-27
 
 ### Changed
-- 发布更新（由 release.sh 自动记录，建议手动补充变更明细）
-
-## [1.10.21] - 2026-11-27
-
-### Added
 - **boxbench.sh (Linux 采集端 v1.9) 补齐与 Windows 端的功能对齐**（此前峰值/均值、C5 分段均为 Windows 独有）：
   - C2 流式改造：`stream:true + stream_options.include_usage`，逐 chunk 计时 → 峰值(1s 滑窗)/均值双口径；usage 取流式尾帧真实统计（chunk 计数与 usage 互验）
   - **C5 长上下文流式分段**：同请求内分段（首 content chunk 前=prefill，其后=decode），输出 prefill_s/decode_s/decode_tps/peak/mean/drop_pct，渲染器直接识别出"上下文衰减"章节
   - E300K 真机验证：C2 峰值 50.6/均值 23.7；C5 prefill 0.74s、decode 60.7 tok/s（长上下文反而更快——prompt cache 生效，MTP 特征）
-- 注：C13 ctxtest 上下文阶梯为 Linux 端独有（Windows 缺，双向差异下次对齐）；runtime_metrics 全程 GPU 采样 Linux 已有 util_overall 等价实现
+- 注：C13 ctxtest 上下文阶梯为 Linux 端独有（Windows 缺，双向差异后续对齐）；runtime_metrics 全程 GPU 采样 Linux 已有 util_overall 等价实现
+- 注：本版本 11-27 发布中断（CHANGELOG/SKILL.md 未 bump 即提交），内容于 v1.10.23 一并正式发布
+
+## [1.10.23] - 2026-11-30
+
+### Fixed
+- **tests/test_live.py 并发断言修复（v1.10.11 起失配）**：v1.10.11 把 C6/C7 从固定 2/4 路改为 2→32 衰减上探（<30% 才继续）后，测试仍硬编码 `c6c7_conc4` 必然产出——mock 服务器毫秒级时序抖动会让上探在任意档终止，KeyError 随机失败且长期未被发现。改为结构自洽断言：conc2 首档必过、conc_max 与最高通过档一致。
+- **发布流程补口子：release.sh 发前置检查**——bump 前先跑 `python3 tests/test_live.py`，测试不过直接终止发布（此前 1.10.22 提交未 bump、未跑测试就上传，被 --check 暴露）。
+
+### Changed
+- 版本号收口：SKILL.md/脚本注释/硬性规则引用统一对齐（脚本内 v1.11.x 注释为内部迭代标记，发布线仍以 CHANGELOG 为准）
