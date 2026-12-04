@@ -177,6 +177,81 @@ phase_fingerprint() {
     echo ",\"cpu_max_mhz\":\"$(LANG=C lscpu 2>/dev/null | awk -F: '/CPU max MHz/{gsub(/^ +/,"");print $2;exit}')\""
     echo ",\"mem_total\":\"$(LANG=C free -h | awk '/Mem:/{print $2}')\""
     echo ",\"mem_available\":\"$(LANG=C free -h | awk '/Mem:/{print $7}')\""
+    # 内存细节 + CPU 封装细节: 统一用 python3 解析 (dmidecode 需 root, 逐级探测; 失败留空不阻塞)
+    MEM_DETAIL=""; CPU_SOCKET=""; CPU_CORE_THREAD=""
+    if command -v python3 >/dev/null 2>&1; then
+      DMI_BIN=""
+      command -v dmidecode >/dev/null 2>&1 && DMI_BIN="$(command -v dmidecode)"
+      # 非 root 时 dmidecode 读不了 /dev/mem, 改走 sudo -n (免密失败也无害, 只是留空)
+      [ -n "$DMI_BIN" ] && [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1 && DMI_BIN="sudo -n $DMI_BIN"
+      HW_DETAIL=$(DMI_BIN="$DMI_BIN" python3 - <<'PYHW'
+import os, re, subprocess
+dmi = os.environ.get("DMI_BIN", "")
+out = {"mem_detail": "", "cpu_socket": "", "cpu_core_thread": ""}
+if dmi:
+    try:
+        txt = subprocess.run(dmi.split() + ["-t", "memory"], capture_output=True, text=True, timeout=20).stdout
+        memtype = speed = ff = ""
+        cnt = 0
+        for line in txt.splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k, v = k.strip(), v.strip()
+            if k == "Type" and not memtype and re.search(r"LPDDR|DDR|SDRAM", v):
+                memtype = v
+            elif k == "Speed" and not speed and re.search(r"\d+ ?MT/s", v):
+                speed = v
+            elif k == "Form Factor" and not ff and re.search(r"SODIMM|DIMM|Chip|Row", v):
+                ff = v
+            elif k == "Size" and "GB" in v and "No" not in v:
+                cnt += 1
+        seg = [s for s in (memtype, speed, ff) if s]
+        if cnt:
+            seg.append(f"{cnt}颗")
+        out["mem_detail"] = " ".join(seg)
+    except Exception:
+        pass
+try:
+    if dmi:
+        txt = subprocess.run(dmi.split() + ["-t", "processor"], capture_output=True, text=True, timeout=20).stdout
+        for line in txt.splitlines():
+            if "Socket Designation:" in line:
+                out["cpu_socket"] = line.split(":", 1)[1].strip()
+                break
+except Exception:
+    pass
+try:
+    txt = subprocess.run(["lscpu"], capture_output=True, text=True, timeout=10).stdout
+    for line in txt.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip(), v.strip()
+        if k == "Socket Designation" and not re.match(r"^\d+$", v):
+            out["cpu_socket"] = v
+        elif k == "Socket(s)" and re.match(r"^\d+$", v):
+            out["cpu_socket"] = out["cpu_socket"] or v
+        elif k == "Thread(s) per core":
+            out["_t"] = v
+        elif k == "Core(s) per socket":
+            out["_c"] = v
+    if out.get("_c") and out.get("_t"):
+        out["cpu_core_thread"] = f"{out['_c']}核/{out['_t']}线程"
+except Exception:
+    pass
+for k in ("_t", "_c"):
+    out.pop(k, None)
+print("|".join(out[x] for x in ("mem_detail", "cpu_socket", "cpu_core_thread")))
+PYHW
+)
+      MEM_DETAIL=$(echo "$HW_DETAIL" | cut -d'|' -f1)
+      CPU_SOCKET=$(echo "$HW_DETAIL" | cut -d'|' -f2)
+      CPU_CORE_THREAD=$(echo "$HW_DETAIL" | cut -d'|' -f3)
+    fi
+    echo ",\"mem_detail\":\"$MEM_DETAIL\""
+    echo ",\"cpu_socket\":\"$CPU_SOCKET\""
+    echo ",\"cpu_core_thread\":\"$CPU_CORE_THREAD\""
     ROOT_DF=$(df -h / | awk 'NR==2{print $2"/"$3" ("$5" used)"}')
     echo ",\"root_disk\":\"$ROOT_DF\""
     echo ",\"blocks\":\"$(lsblk -dn -o NAME,SIZE,TYPE 2>/dev/null | awk '{print $1"="$2"("$3")"}' | paste -sd' ' - | tr -d '\n\r')\""
