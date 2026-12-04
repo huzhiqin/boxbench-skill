@@ -852,8 +852,28 @@ def main():
 <div class="panel"><table>
 <thead><tr><th style="width:24%">项目</th><th>规格</th></tr></thead><tbody>
 <tr><td>AI 加速卡</td><td><b>{esc(accel_str or 'N/A')}</b>（算力 {esc(tops)}，带宽 {esc(bw)}）</td></tr>
-<tr><td>SoC / CPU</td><td>{esc(a.get('cpu_model','')).strip()} × {esc(a.get('cpu_cores','?'))} 核（{esc(a.get('cpu_arch','?'))}，最高 {esc(str(a.get('cpu_max_mhz','0')).strip())} MHz）</td></tr>
-<tr><td>内存</td><td>统一内存 {esc(a.get('mem_total','?'))}（可用 {esc(a.get('mem_available','?'))}）— CPU/NPU 共享</td></tr>
+<tr><td>SoC / CPU</td><td>{esc(a.get('cpu_model','')).strip()} × {esc(a.get('cpu_cores','?'))} 核（{esc(a.get('cpu_arch','?'))}，最高 {esc(str(a.get('cpu_max_mhz','0')).strip())} MHz）</td></tr>"""
+    _mem_detail = str(a.get('mem_detail','')).strip()
+    _mem_extra = ''
+    if _mem_detail:
+        # 格式: 类型|速度|形态|颗粒数
+        parts = _mem_detail.split('|')
+        _seg = []
+        if len(parts) >= 1 and parts[0]: _seg.append(parts[0].strip())
+        if len(parts) >= 2 and parts[1]: _seg.append(parts[1].strip())
+        if len(parts) >= 3 and parts[2]: _seg.append(parts[2].strip())
+        if len(parts) >= 4 and parts[3] and parts[3] != '0': _seg.append(f"{parts[3]} 颗")
+        if _seg:
+            _mem_extra = ' — ' + ' / '.join(_seg)
+    _socket = str(a.get('cpu_socket','')).strip()
+    _core_thread = str(a.get('cpu_core_thread','')).strip()
+    _cpu_extra = ''
+    if _socket:
+        _cpu_extra += f'，封装 {_socket}'
+    if _core_thread:
+        _cpu_extra += f'（{_core_thread}）'
+    html += f"""{_cpu_extra}
+<tr><td>内存</td><td>统一内存 {esc(a.get('mem_total','?'))}（可用 {esc(a.get('mem_available','?'))}）{_mem_extra}— CPU/NPU 共享</td></tr>
 <tr><td>存储</td><td>根分区 {esc(a.get('root_disk','?'))}｜块设备：{esc(a.get('blocks','?'))}</td></tr>
 <tr><td>系统</td><td>{esc(a.get('os','?'))}（内核 {esc(a.get('kernel','?'))}）</td></tr>
 <tr><td>网络</td><td>{esc(a.get('interfaces','?'))}</td></tr>
