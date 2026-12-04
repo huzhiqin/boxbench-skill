@@ -400,3 +400,12 @@ All notable changes to BoxBench Skill will be documented in this file.
 
 ### Changed
 - 版本号收口：SKILL.md/脚本注释/硬性规则引用统一对齐（脚本内 v1.11.x 注释为内部迭代标记，发布线仍以 CHANGELOG 为准）
+
+## [1.10.24] - 2026-12-04
+
+### Added
+- **硬件指纹细化（阶段 A 升级）**：phase_fingerprint 新增 3 字段——`mem_detail`（内存类型/频率/颗粒数，dmidecode -t memory）、`cpu_socket`（CPU 封装，dmidecode -t processor Socket Designation）、`cpu_core_thread`（核/线程）
+  - 起因：KyserAI 盒子（strix-halo）实测时 LPDDR5-8000/FP11 封装等细节要人工 SSH 追问才知道，报告缺关键硬件细节
+  - 实现要点：python3 统一解析（Buildroot 精简 awk 兼容差）；非 root 自动套 `sudo -n dmidecode`（免密失败静默留空不阻塞）；Buildroot 精简版 lscpu 无 Socket Designation 行，dmidecode 是 socket 唯一来源；dmidecode 不存在时全字段留空不影响主流程
+  - 真机验证（KyserAI/Buildroot 2025.11.3）：LPDDR5 8000 MT/s 8颗 + FP11LPDDR5x + 16核/2线程 全部采到
+- 渲染端："核心硬件规格"表同步展示——CPU 行追加封装/核线程，内存行追加 类型/频率/形态/颗粒数
