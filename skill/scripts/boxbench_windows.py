@@ -41,7 +41,7 @@ for _s in (sys.stdout, sys.stderr):
         except (ValueError, OSError):
             pass
 
-VERSION = "1.11.0"
+VERSION = "1.11.2"
 SPEC_VERSION = "1.8"
 AI_PORTS = [1234, 17701, 8080, 8088, 11434, 8000, 9997]  # LM Studio 默认 1234 在最前
 
@@ -477,10 +477,11 @@ LONG_PARA = ("智能制造通过工业物联网、人工智能、大数据分析
 
 
 class PhaseC:
-    def __init__(self, api, model, thinking="none"):
+    def __init__(self, api, model, thinking="none", model_files=None):
         self.api = api
         self.model = model
         self.thinking = thinking
+        self.model_files = model_files or []
         self.no_think_field = {"reasoning_effort": "none"} if thinking == "none" else {}
 
     def post(self, payload, timeout=TIMEOUT):
@@ -912,11 +913,20 @@ class PhaseC:
 
         notes = ["C1 冷启动加载未测：服务由外部预先启动，未做服务重启计时（禁止估算）；"
                  "需要时在 LM Studio/引擎中重新加载模型并自行计时后手工并入报告。",
-                 "C11 多模态未测：需服务以视觉模式(mmproj)启动, 单独重启后测。",
                  "C5 长上下文解码衰减：v1.3.9 起用流式同请求分段计时实测（prefill/decode 分离），"
                  "不再以「缺分段计时」跳过；判定基线 SPEC §4.3 衰减 <20%。",
                  "C3 TTFT 口径：流式请求首个非空 content chunk 到达时间（较 boxbench.sh 的 curl "
                  "总耗时口径更严格）。"]
+        # C11 视觉能力自适应提示 (v1.11.2): 探测 mmproj 附件, 有则提示可测, 无则记录无视觉条件
+        _mm = [f["path"] for f in (self.model_files or [])
+               if os.path.basename(f["path"]).lower().startswith("mmproj")]
+        if _mm:
+            notes.append("C11 多模态：检测到视觉编码器附件（%s），设备具备视觉多模态条件；"
+                         "当前服务未以视觉模式加载 mmproj, 可用 lms load 挂载后单独测 C11。"
+                         % os.path.basename(_mm[0]))
+        else:
+            notes.append("C11 多模态未测：未检测到 mmproj 视觉编码器附件, 当前无视觉多模态条件"
+                         "（后期新增视觉模型后重跑本测试即可自动识别）。")
         if self.thinking == "none":
             notes.append("思考控制：全部请求注入 reasoning_effort=none（LM Studio 上 "
                          "chat_template_kwargs/enable_thinking//no_think 均无效, 见 PLATFORM_NOTES）。")
@@ -965,6 +975,9 @@ def collect_engine_info(api, model, model_files):
              "| 本地服务 --port %s（GUI 启动, 无原生命令行, 以上为等价加载参数）"
              % (model, ctx or ps.get("context", "?"), ps.get("parallel", "?"),
                 model, port))
+    # C11 视觉能力探测 (v1.11.2): 模型目录中有 mmproj* 附件 = 设备具备视觉多模态条件
+    mmproj_files = [f["path"] for f in model_files
+                    if os.path.basename(f["path"]).lower().startswith("mmproj")]
     return {
         "engine_name": "LM Studio %s (OpenAI-compatible local server, llama.cpp CUDA12 backend)"
                        % lmver,
@@ -973,6 +986,7 @@ def collect_engine_info(api, model, model_files):
                        os.path.join(os.path.expanduser("~"),
                                     "AppData", "Local", "Programs", "LM Studio", "LM Studio.exe")),
         "engine_cmd": equiv,
+        "mmproj_files": mmproj_files,
         "ctx_size": ctx or str(ps.get("context", "未记录")),
         "model_file": os.path.basename(mfile) if mfile else "未记录",
         "model_path": mfile or "未记录",
@@ -1078,10 +1092,12 @@ def main():
                                              "engine": collect_engine_info(args.api, m,
                                                                            phase_b["model_files"]),
                                              "phase_c": PhaseC(args.api, m,
-                                                               args.thinking).run()})
+                                                               args.thinking,
+                                                               model_files=phase_b["model_files"]).run()})
             else:
                 progress_model(targets[0])
-                result["phase_c"] = PhaseC(args.api, targets[0], args.thinking).run()
+                result["phase_c"] = PhaseC(args.api, targets[0], args.thinking,
+                                           model_files=phase_b["model_files"]).run()
 
     result["skipped_models"] = build_skipped_models(phase_b["model_files"], targets,
                                                     cls["infer_mem_gb"])
