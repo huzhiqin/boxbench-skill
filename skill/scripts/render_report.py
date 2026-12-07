@@ -636,12 +636,20 @@ def render_model_tests(c, mname):
         add("C10", "显存占用", "加载后加速卡管理工具读数",
             esc(c.get("c10_vram", "N/A")), None, "记录值（无硬标准）")
         c11 = c.get("c11_mmproj")
+        hint = c.get("c11_hint") or {}
         if c11 is not None:
             add("C11", "视觉多模态", "带 mmproj 启动 + 图片输入",
                 esc(c11.get("val", "")), int(c11.get("ok", -1)), esc(c11.get("note", "")))
+        elif hint.get("detected"):
+            _mmn = "、".join(hint.get("mmproj", []) or ["mmproj"])
+            add("C11", "视觉多模态", "带 mmproj 启动 + 图片输入",
+                "⭐ 检测到视觉能力，未测", None,
+                "模型目录存在视觉编码器（%s），设备具备多模态条件；"
+                "用 --mmproj 挂载重启服务后单独测 C11 即可出分" % esc(_mmn))
         else:
+            _hint_note = hint.get("note") or "需独立重启服务, 单独执行"
             add("C11", "视觉多模态", "带 mmproj 启动 + 图片输入", "未测", None,
-                "需独立重启服务, 单独执行")
+                esc(_hint_note))
         add("C12", "输出质量抽查", "C2 生成文本人工抽查: 通顺/无乱码/无复读",
             "样本见下方", 1 if c12 and len(str(c12)) > 20 else None,
             "截取回复前 80 字供人工核验")
