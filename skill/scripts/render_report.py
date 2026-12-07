@@ -560,8 +560,10 @@ def render_model_tests(c, mname):
             add("C5", "长上下文解码衰减", "同 C4 长上下文会话的解码速度 vs C2",
                 "未实测（缺流式分段计时）", None,
                 esc(c5.get("error") or "旧数据无分段计时，按 SPEC 不计入通过率"))
-        # C6/C7: 并发能力上探 (SPEC v1.7) — 单路基准 + 2/4/8/16/32 倍增阶梯
+        # C6/C7: 并发能力上探 (v1.11 SLO 口径) — 单路基准 + 倍增阶梯(32 后继续 ×2)直到破线
         conc_max = int(c.get("conc_max", 0) or 0)
+        slo_max = int(c.get("conc_slo_max", 0) or 0)
+        slo_tps = float(c.get("slo_tps", 8) or 8)
         cb = c.get("conc_baseline", {})
         cbw = float(cb.get("wall_s", 0)) if cb else 0
         # 兼容旧数据: 无 conc_max 时从 c6c7_conc2/conc4 推导
@@ -570,43 +572,62 @@ def render_model_tests(c, mname):
             _o4 = int(conc4.get("ok", 0)) if conc4 else 0
             if _o4 == 4: conc_max = 4
             elif _o2 == 2: conc_max = 2
+        # 兼容旧数据: 无 conc_slo_max 时从各档 per_tok_s/聚合吞吐反推 (≥8 tok/s 线)
+        if not slo_max and conc_max >= 2:
+            for _n in (2, 4, 8, 16, 32, 64, 128, 256):
+                _cc = c.get(f"c6c7_conc{_n}")
+                if not _cc: break
+                _pt = _cc.get("per_tok_s")
+                if _pt is None:
+                    _ct = int(_cc.get("completion_tokens", 0) or 0)
+                    _wl = float(_cc.get("wall_s", 0) or 0)
+                    _agg = (_ct / _wl) if (_ct > 0 and _wl > 0) else (200.0 * _n / _wl if _wl > 0 else 0)
+                    _pt = _agg / _n
+                if _pt >= slo_tps:
+                    slo_max = _n
+                else:
+                    break
         # C6 行: 阶梯各档明细
         lad_parts = []
-        for n in (2, 4, 8, 16, 32):
-            cc = c.get(f"c6c7_conc{n}", {})
+        for _n in (2, 4, 8, 16, 32, 64, 128, 256):
+            cc = c.get(f"c6c7_conc{_n}", {})
             if not cc: continue
-            okn = int(cc.get("ok", -1)); tot = int(cc.get("total", n))
+            okn = int(cc.get("ok", -1)); tot = int(cc.get("total", _n))
             ctok = int(cc.get("completion_tokens", -1)); cwl = float(cc.get("wall_s", 0))
             v = cc.get("verdict", "")
-            agg = ctok / cwl if (ctok > 0 and cwl > 0) else 0
-            per = agg / n if agg > 0 else (cwl / n if cwl > 0 else 0)
-            drop = ((per - cbw) / cbw * 100) if (cbw > 0 and per > 0) else None
+            _pt = cc.get("per_tok_s")
+            if _pt is None:
+                agg = ctok / cwl if (ctok > 0 and cwl > 0) else 0
+                _pt = agg / _n if agg > 0 else (cwl / _n if cwl > 0 else 0)
             seg = f"{okn}/{tot}"
             if cwl: seg += f" {cwl:.1f}s"
-            if per: seg += f" 单路≈{per:.0f} tok/s"
-            if drop is not None: seg += f" 衰减{drop:.0f}%"
-            if v == "degraded": seg += " ⚠衰减超标"
+            if _pt: seg += f" 单路≈{_pt:.1f} tok/s"
+            if v == "slo_breach": seg += f" ⚠低于SLO {slo_tps:.0f}线"
             elif okn < tot: seg += " ❌"
-            lad_parts.append(f"{n}路: {seg}")
+            lad_parts.append(f"{_n}路: {seg}")
         if lad_parts:
-            _cbnote = f"单路基准 {cbw:.1f}s" + (f" / {int(cb.get('completion_tokens',0) or 0)} tok" if cb and int(cb.get("completion_tokens", 0) or 0) > 0 else "") if cbw > 0 else "旧数据无单路基准，衰减按 wall/n 近似"
-            add("C6", "并发阶梯（2/4/8/16/32）", "单路基准后逐档倍增，每档全部成功且衰减<30%才继续",
+            _cbnote = f"单路基准 {cbw:.1f}s" + (f" / {int(cb.get('completion_tokens',0) or 0)} tok" if cb and int(cb.get("completion_tokens", 0) or 0) > 0 else "") + f"；SLO 判定线: 折算单路 ≥{slo_tps:.0f} tok/s（开发对话流畅下限）"
+            add("C6", "并发阶梯（2→…逐档倍增）", "单路基准后逐档倍增上探，直到失败或折算单路低于 SLO 线",
                 " ｜ ".join(lad_parts), None, _cbnote)
         else:
-            add("C6", "并发阶梯（2/4/8/16/32）", "单路基准后逐档倍增",
+            add("C6", "并发阶梯（2→…逐档倍增）", "单路基准后逐档倍增",
                 "未采集（旧数据无阶梯明细）", None, "")
-        # C7 行: 最大无衰减并发数 (conc_max)
-        if conc_max >= 1:
-            c7val = f"<b>{conc_max} 路</b>"
+        # C7 行: 舒适共用容量 (conc_slo_max) 为主, 全成功上限 (conc_max) 为辅
+        if slo_max >= 1:
+            c7val = f"<b>{slo_max} 人</b>舒适共用（折算单路 ≥{slo_tps:.0f} tok/s）"
+            if conc_max > slo_max:
+                c7val += f"；全成功上限 {conc_max} 路（低于此线仅适合后台/批处理任务）"
             c7ok = 1
-            c7note = "SPEC: 倍增上探至首个失败/衰减≥30%档，前一档即设备并发承载上限"
-            if conc_max >= 32:
-                c7val += "（已触顶 32 路档，实际可能更高）"
+            c7note = f"SLO 判定: 倍增上探至折算单路 <{slo_tps:.0f} tok/s 档终止，前一档即舒适共用容量（8 tok/s ≈ 开发对话流畅下限）"
+        elif conc_max >= 1:
+            c7val = f"全成功 {conc_max} 路，但均未达 {slo_tps:.0f} tok/s SLO 线（仅适合后台/批处理）"
+            c7ok = 1
+            c7note = "SLO 口径无舒适档；conc_max 为全部成功口径"
         else:
             c7val = "单路基准失败，未上探"
             c7ok = 0
             c7note = "基准请求不通过无法判定并发能力"
-        add("C7", "最大并发（conc_max）", "并发阶梯上探的实测无衰减上限",
+        add("C7", "舒适共用容量（conc_slo_max）", "折算单路 ≥SLO tok/s 的最大并发路数",
             c7val, c7ok, c7note)
         add("C8", "工具调用 Function Calling", "OpenAI tools API: 查询北京天气(get_weather)",
             "正确发起调用", int(c8.get("ok", -1)), "finish_reason=tool_calls 且参数正确")
@@ -645,6 +666,8 @@ def render_model_tests(c, mname):
         "conc4_total": int(conc4.get("total", 4)) if conc4 else 4,
         "conc4_wall": float(conc4.get("wall_s", 0)) if conc4 else 0,
         "conc_max": conc_max,
+        "conc_slo_max": slo_max,
+        "slo_tps": slo_tps,
         "vram": c.get("c10_vram", "N/A"),
         "c4_ok": int(c4.get("ok", -1)) if c4 else -1,
         "c2_wall": float(c2.get("wall_s", 0)) if c2 else 0,
@@ -841,7 +864,7 @@ def main():
   <div class="card"><div class="k">内存带宽</div><div class="v hl">{esc(bw)}</div><div class="k">统一内存</div></div>
   <div class="card"><div class="k">推理显存</div><div class="v">{esc(cls.get('infer_mem_gb','?'))}<small> GB 可用</small></div><div class="k">加载后占用 {esc(main_stats.get('vram','-'))}</div></div>
   <div class="card"><div class="k">解码速度（峰值/均值）</div><div class="v">{((('%s' % ('%.1f' % main_stats['spd_peak'])) if isinstance(main_stats.get('spd_peak'),(int,float)) else '—') + '<small>/</small>' + ('%.1f' % main_stats.get('est_tps',0)))}<small> tok/s</small></div><div class="k">{esc(main_name)}｜峰值=1s 瞬时窗</div></div>
-  <div class="card"><div class="k">最大并发</div><div class="v">{main_stats.get('conc_max',0)}<small> 路无衰减</small></div><div class="k">阶梯上探实测</div></div>
+  <div class="card"><div class="k">舒适共用容量</div><div class="v">{main_stats.get('conc_slo_max') or main_stats.get('conc_max',0)}<small> 人</small></div><div class="k">折算单路 ≥{main_stats.get('slo_tps',8):.0f} tok/s</div></div>
   <div class="card"><div class="k">首字延迟</div><div class="v">{main_stats.get('ttft',0):.2f}<small> s</small></div><div class="k">TTFT 最优模型</div></div>
 </div>
 """
@@ -936,12 +959,13 @@ def main():
             ok = r[2]["c4_ok"]
             cell = "✅ 正确" if ok == 1 else ("❌" if ok == 0 else "—")
             html += f'<td class="c">{cell}</td>'
-        html += f'</tr>\n<tr><td><b>最大并发 C7</b></td>'
-        best_conc = max((r[2].get("conc_max", 0) for r in rendered), default=0)
+        html += f'</tr>\n<tr><td><b>舒适共用 C7</b></td>'
+        best_conc = max((r[2].get("conc_slo_max") or r[2].get("conc_max", 0) for r in rendered), default=0)
         for r in rendered:
-            cm = r[2].get("conc_max", 0)
-            v = f"{cm} 路" if cm else "—"
-            cell = f'<span class="best">{v} ◀</span>' if cm == best_conc and cm > 0 else v
+            cm = r[2].get("conc_slo_max") or 0
+            cmt = r[2].get("conc_max", 0)
+            v = f"{cm} 人 (≥{r[2].get('slo_tps',8):.0f} tok/s)" if cm else (f"{cmt} 路(全成功,未达SLO)" if cmt else "—")
+            cell = f'<span class="best">{v} ◀</span>' if cm and cm == best_conc else v
             html += f'<td class="c">{cell}</td>'
         html += f'</tr>\n<tr><td><b>工具调用 C8</b></td>'
         for r in rendered:
@@ -1130,7 +1154,7 @@ def main():
 <tr><td>综合可用性</td><td>{pill(label + f'（{rate:.0f}%）', 'p-ok' if rate>=90 else ('p-mid' if rate>=70 else 'p-no'))}</td></tr>
 <tr><td>NPU 算力利用评估</td><td>{util_concl}</td></tr>
 <tr><td>{'推荐模型' if is_multi else '测试模型'}</td><td><b>{esc(best_model)}</b>（解码均值 {main_stats.get('est_tps',0):.1f} tok/s{'，峰值 ' + format(main_stats['spd_peak'], '.1f') + ' tok/s' if isinstance(main_stats.get('spd_peak'),(int,float)) else ''}，{'usage 口径' if main_stats.get('tps_src')=='usage' else '估算口径'}）</td></tr>
-<tr><td>建议并发规模</td><td>{f'<b>{main_stats.get("conc_max",0)} 路并发无衰减</b>（阶梯上探实测口径）' if not all_skipped else '未测（服务未就绪）'}</td></tr>
+<tr><td>建议共用规模</td><td>{f'<b>{main_stats.get("conc_slo_max") or 0} 人舒适共用</b>（折算单路 ≥{main_stats.get("slo_tps",8):.0f} tok/s，阶梯上探实测口径；全成功上限 {main_stats.get("conc_max",0)} 路）' if not all_skipped else '未测（服务未就绪）'}</td></tr>
 <tr><td>Agent 场景可用性</td><td>{'✅ 工具调用 + 多轮记忆均通过' if not all_skipped and main_stats.get('toolcall')==1 and main_stats.get('multiturn')==1 else '见实测明细 C8/C9'}</td></tr>
 <tr><td>长上下文能力</td><td>{html_last_ctx or ('✅ ~2000 token prefill + 摘要正确' if not all_skipped and main_stats.get('c4_ok')==1 else '见实测明细 C4')}</td></tr>
 <tr><td>数据口径</td><td>全部数值来自本机实测（API 计时 + 管理工具读数），非厂商标称值</td></tr>
