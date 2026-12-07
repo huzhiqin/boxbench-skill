@@ -25,8 +25,8 @@
 #     BOX_AGENT_AUTOINSTALL=0  关闭 OpenClaw 自动安装 (默认: Linux 未装时自动 install.sh 安装)
 # 产出: ./boxbench_results_{YYYYMMDD_HHMMSS}.json (stdout 输出路径)
 # =============================================================
-VERSION="1.9"
-SPEC_VERSION="1.7"
+VERSION="1.11"
+SPEC_VERSION="1.8"
 OUT="boxbench_results_$(date +%Y%m%d_%H%M%S).json"
 # 运行日志落盘 (过程留痕: 每步时间戳, 供复核/复盘/证明真实执行)
 RUNLOG="boxbench_run_$(date +%Y%m%d_%H%M%S).log"
@@ -490,10 +490,12 @@ json.dump({
 PYEOF
 )"
     progress context done "长输入+C5 分段采集结束"
-    # C6/C7: 并发能力上探 (v1.8): 单路基准 → 2/4/8/16/32 倍增阶梯, 每档全部成功
-    # 且单路耗时较基准衰减 <30% 才继续, 首个失败档的前一档 = 最大无衰减并发 (conc_max)
+    # C6/C7: 并发能力上探 (v1.11, SLO 口径): 单路基准 → 2/4/8/16/32 倍增阶梯 → 32 后 ×2 继续
+    # 上探直到 (a) 有失败请求 或 (b) 折算单路速度 < SLO 线 (BOXBENCH_SLO_TPS, 默认 8 tok/s 舒适共用线)
+    # conc_max = 破线前一档; conc_slo_max = 折算单路 ≥SLO 的最大路数 (决定"舒适共用人数")
     progress context done "长输入+C5 分段采集完成"
-    progress concurrency running "并发阶梯上探: 单路基准 → 2/4/8/16/32 逐档倍增"
+    SLO_TPS="${BOXBENCH_SLO_TPS:-8}"
+    progress concurrency running "并发阶梯上探 (SLO ${SLO_TPS} tok/s): 2/4/8/16/32 → 64/128 逐档倍增"
     # 单路基准请求 (与阶梯同规格: 200 max_tokens 生成), 作为衰减判定基准
     T0=$(date +%s.%N)
     curl -s --max-time 380 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
@@ -505,9 +507,13 @@ PYEOF
     BASE_WALL=$(echo "$T1 $T0" | awk '{printf "%.2f",$1-$2}')
     echo ",\"conc_baseline\":{\"ok\":$BASE_OK,\"wall_s\":$BASE_WALL,\"completion_tokens\":$BASE_TOK,\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
     CONC_MAX=0
+    SLO_MAX=0
     if [ "$BASE_OK" = 1 ]; then
-      CONC_MAX=1
-      for N in 2 4 8 16 32; do
+      CONC_MAX=1; SLO_MAX=1
+      # 阶梯: 2..32 固定档, 之后 ×2 继续 (64/128/256) 直到破线
+      N=1
+      while :; do
+        if [ $N -lt 32 ]; then N=$((N*2)); else N=$((N*2)); fi
         progress concurrency running "执行 ${N} 路并发请求"
         T0=$(date +%s.%N)
         CUR_PIDS=""
@@ -528,25 +534,25 @@ PYEOF
           fi
         done
         WALLN=$(echo "$T1 $T0" | awk '{printf "%.2f",$1-$2}')
-        # 衰减判定: 本档耗时 vs 基准。有 usage 时按"本档完成 token 量折算串行基准份数"修正;
-        # 无 usage 时退化口径 wall/路数 (已知坑: 引擎并发响应可能不回 usage, 此时判 wall_s)
-        VERDICT=$(python3 -c "
-ok=$OKN; n=$N; wall=$WALLN; bw=$BASE_WALL; ctok=$CTOK
+        # SLO 判定: 折算单路速度 = 完成token总量/墙钟 (有 usage 精确; 无 usage 退化 200*路数/墙钟)
+        # conc_max 保留旧口径 (全部成功即计入), conc_slo_max 按 ≥SLO_TPS 判定
+        read -r VERDICT PERTPS <<< "$(python3 -c "
+ok=$OKN; n=$N; wall=$WALLN; ctok=$CTOK
 if ok < n:
-    print('fail')
+    print('fail 0')
 else:
-    equiv = (ctok / 200.0) if ctok > 0 else float(n)
-    per = wall / equiv if equiv > 0 else wall
-    drop = (per - bw) / bw * 100 if bw > 0 else 0
-    print('ok' if drop < 30 else 'degraded')")
-        echo ",\"c6c7_conc${N}\":{\"ok\":$OKN,\"total\":$N,\"wall_s\":$WALLN,\"completion_tokens\":$CTOK,\"verdict\":\"$VERDICT\",\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
+    tps = (ctok/wall) if ctok > 0 else (200.0*n/wall)
+    per = tps/n
+    print('ok %.2f' % per if per >= $SLO_TPS else 'slo_breach %.2f' % per)")"
+        echo ",\"c6c7_conc${N}\":{\"ok\":$OKN,\"total\":$N,\"wall_s\":$WALLN,\"completion_tokens\":$CTOK,\"per_tok_s\":${PERTPS:-0},\"verdict\":\"$VERDICT\",\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
         if [ "$VERDICT" = "ok" ]; then
           CONC_MAX=$N
+          SLO_MAX=$N
         else
-          if [ "$VERDICT" = "degraded" ]; then
-            log "并发 ${N} 路全部成功但单路衰减 ≥30%, 上探终止 (conc_max=$CONC_MAX)"
+          if [ "$VERDICT" = "slo_breach" ]; then
+            log "并发 ${N} 路全部成功但折算单路 ${PERTPS} tok/s < SLO ${SLO_TPS}, 上探终止 (conc_slo_max=$SLO_MAX)"
           else
-            log "并发 ${N} 路有失败请求, 上探终止 (conc_max=$CONC_MAX)"
+            log "并发 ${N} 路有失败请求, 上探终止 (conc_max=$CONC_MAX, conc_slo_max=$SLO_MAX)"
           fi
           break
         fi
@@ -554,8 +560,8 @@ else:
     else
       log "⚠ 单路基准请求失败, 并发阶梯跳过"
     fi
-    echo ",\"conc_max\":$CONC_MAX"
-    progress concurrency done "并发上探结束: 最大无衰减并发 ${CONC_MAX} 路"
+    echo ",\"conc_max\":$CONC_MAX,\"conc_slo_max\":$SLO_MAX,\"slo_tps\":$SLO_TPS"
+    progress concurrency done "并发上探结束: 全成功上限 ${CONC_MAX} 路 / 舒适共用 (≥${SLO_TPS} tok/s) ${SLO_MAX} 人"
     progress tools running "验证 function calling 响应"
     TR=$(curl -s --max-time 100 "$API/v1/chat/completions" -H 'Content-Type: application/json' -d '{
       "messages":[{"role":"user","content":"北京现在天气怎么样？请帮我查一下"}],
