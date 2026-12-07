@@ -2,6 +2,14 @@
 
 All notable changes to BoxBench Skill will be documented in this file.
 
+## [1.11.2] - 2026-12-07
+
+### Added
+- **C11 视觉能力自动探测**（boxbench.sh / boxbench_windows.py / render_report.py）——解决"设备后期才加视觉多模态，第二次跑才发现不了"的问题
+  - 采集端自动扫描模型目录的 `mmproj*` 附件：Windows 端 `engine.mmproj_files` 字段，Linux 端 `phase_c.c11_hint` 字段（detected + mmproj 文件名）
+  - C11 notes 从写死文案改为自适应：有 mmproj → "检测到视觉能力，未测（--mmproj 挂载后可出分）"；无 → "未检测到，后期新增后重跑可自动识别"
+  - 渲染端 C11 行三态：实测数据（c11_mmproj）> 检测到提示（⭐）> 未检测到
+
 ## [1.11.0] - 2026-12-07
 
 ### Changed
