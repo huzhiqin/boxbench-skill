@@ -419,3 +419,8 @@ All notable changes to BoxBench Skill will be documented in this file.
 
 ### Changed
 - 发布更新（由 release.sh 自动记录，建议手动补充变更明细）
+
+## [1.11.2] - 2026-12-07
+
+### Changed
+- 发布更新（由 release.sh 自动记录，建议手动补充变更明细）
