@@ -25,7 +25,7 @@
 #     BOX_AGENT_AUTOINSTALL=0  关闭 OpenClaw 自动安装 (默认: Linux 未装时自动 install.sh 安装)
 # 产出: ./boxbench_results_{YYYYMMDD_HHMMSS}.json (stdout 输出路径)
 # =============================================================
-VERSION="1.11"
+VERSION="1.11.2"
 SPEC_VERSION="1.8"
 OUT="boxbench_results_$(date +%Y%m%d_%H%M%S).json"
 # 运行日志落盘 (过程留痕: 每步时间戳, 供复核/复盘/证明真实执行)
@@ -309,6 +309,7 @@ phase_inventory() {
 phase_collect() {
   progress service running "检查推理服务就绪状态"
   log "阶段C: 模型实测采集 (API=$API)"
+  export BB_MPATH="${MPATH:-}"   # C11 视觉探测用: 当前模型路径
   if ! curl -s --max-time 5 "$API/health" | grep -q '"ok"'; then
     log "⚠ 服务未就绪($API/health)，跳过阶段C。"
     echo "{\"skipped\":\"service_not_ready\",\"api\":\"$API\"}" > "$TMPD/phasec_fragment.json"
@@ -616,6 +617,18 @@ try:
     ts=[float(p[3]) for p in us if len(p)>=4 and float(p[3])>=0]
     print(max(ts) if ts else -1)
 except Exception: print(-1)")"
+    # C11 视觉能力自适应提示 (v1.11.2): 模型目录有 mmproj* = 具备视觉条件
+    python3 -c "
+import json, os, glob
+mmp = []
+mp = os.environ.get('BB_MPATH','')
+if mp:
+    d = os.path.dirname(mp)
+    mmp = sorted(glob.glob(os.path.join(d,'mmproj*')) + glob.glob(os.path.join(d,'*/mmproj*')))
+if mmp:
+    print(',\"c11_hint\":{\"detected\":true,\"mmproj\":%s,\"note\":\"检测到视觉编码器附件，设备具备视觉多模态条件；当前服务未挂载 mmproj，可用 --mmproj 重启服务后单独测 C11\"}' % json.dumps([os.path.basename(x) for x in mmp]))
+else:
+    print(',\"c11_hint\":{\"detected\":false,\"note\":\"未检测到 mmproj 视觉编码器附件，当前无视觉多模态条件（后期新增视觉模型后重跑本测试即可自动识别）\"}')" 2>/dev/null || echo ',\"c11_hint\":{\"detected\":false}'
     echo "}"
   } > "$TMPD/phasec_fragment.json"
   # Correct execution status when API responses are missing or incomplete.
@@ -707,13 +720,20 @@ try:
     print(d.get("default_generation_settings",{}).get("n_ctx") or d.get("total_slots",""))
 except Exception: pass' 2>/dev/null)
   # 输出 JSON 片段 (每行 "key":value, 行间逗号由调用方拼; 值均已 json.dumps 转义)
+  # C11 视觉能力探测 (v1.11.2): 模型同目录/常见目录找 mmproj* 附件
+  local MMPROJ=""
+  if [ -n "$MPATH" ]; then
+    local MDIR; MDIR=$(dirname "$MPATH")
+    MMPROJ=$(ls "$MDIR"/mmproj* "$MDIR"/*/mmproj* 2>/dev/null | head -1)
+  fi
   printf '"engine_name":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ENAME")"
   printf '"engine_build":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$EBUILD")"
   printf '"engine_bin":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ENGINE")"
   printf '"engine_cmd":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$CMDLINE")"
   printf '"ctx_size":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "${CTX:-$MCTX}")"
   printf '"model_file_size":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MFSIZE")"
-  printf '"model_quant":%s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MQUANT")"
+  printf '"model_quant":%s,\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MQUANT")"
+  printf '"mmproj_files":%s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1].split(chr(0)) if sys.argv[1] else []))' "$MMPROJ")"
 }
 
 # ---------- 分类: 硬件分档 + 推荐模型清单 ----------
