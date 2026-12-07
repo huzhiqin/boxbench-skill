@@ -409,3 +409,8 @@ All notable changes to BoxBench Skill will be documented in this file.
   - 实现要点：python3 统一解析（Buildroot 精简 awk 兼容差）；非 root 自动套 `sudo -n dmidecode`（免密失败静默留空不阻塞）；Buildroot 精简版 lscpu 无 Socket Designation 行，dmidecode 是 socket 唯一来源；dmidecode 不存在时全字段留空不影响主流程
   - 真机验证（KyserAI/Buildroot 2025.11.3）：LPDDR5 8000 MT/s 8颗 + FP11LPDDR5x + 16核/2线程 全部采到
 - 渲染端："核心硬件规格"表同步展示——CPU 行追加封装/核线程，内存行追加 类型/频率/形态/颗粒数
+
+## [1.10.25] - 2026-12-07
+
+### Changed
+- 发布更新（由 release.sh 自动记录，建议手动补充变更明细）
