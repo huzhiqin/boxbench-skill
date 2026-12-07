@@ -41,8 +41,8 @@ for _s in (sys.stdout, sys.stderr):
         except (ValueError, OSError):
             pass
 
-VERSION = "1.7.0"
-SPEC_VERSION = "1.7"
+VERSION = "1.11.0"
+SPEC_VERSION = "1.8"
 AI_PORTS = [1234, 17701, 8080, 8088, 11434, 8000, 9997]  # LM Studio 默认 1234 在最前
 
 
@@ -469,6 +469,7 @@ def api_list_models(api):
 
 # ---------------- 阶段 C: 模型实测 ----------------
 TIMEOUT = 300
+SLO_TPS = float(os.environ.get("BOXBENCH_SLO_TPS", "8"))  # 舒适共用判定线: 折算单路 tok/s
 LONG_PARA = ("智能制造通过工业物联网、人工智能、大数据分析和数字孪生技术的深度融合，实现生产过程的自主感知、"
              "自主决策和自主执行。智能工厂中设备互联产生海量数据，边缘计算节点负责实时预处理，云端平台承担"
              "模型训练与全局优化。机器视觉引入质检环节后缺陷识别准确率大幅提升。预测性维护系统通过振动温度"
@@ -769,8 +770,9 @@ class PhaseC:
             c["c5_ctx_decode"] = {"ok": None, "error": str(e)}
 
         end_step("context", {"ok": 0 if c.get("c4_long_ctx", {}).get("ok") != 1 or c.get("c5_ctx_decode", {}).get("error") else 1})
-        progress("concurrency", "running", "并发阶梯上探: 单路基准 → 2/4/8/16/32 逐档倍增")
-        # C6 / C7 并发能力上探 (SPEC v1.7): 单路基准 → 倍增阶梯 → conc_max
+        progress("concurrency", "running", "并发阶梯上探 (SLO %s tok/s): 2/4/8/16/32 → 64/128 逐档倍增" % SLO_TPS)
+        # C6 / C7 并发能力上探 (v1.11 SLO 口径): 单路基准 → 倍增阶梯(32 后 ×2 继续) →
+        # 上探直到失败或折算单路 < SLO; conc_max=全成功上限, conc_slo_max=舒适共用人数
         def one(i):
             try:
                 d, _ = self.post({"model": self.model,
@@ -787,9 +789,13 @@ class PhaseC:
         bwall = time.perf_counter() - t0
         c["conc_baseline"] = {"ok": bok, "wall_s": round(bwall, 2), "completion_tokens": btok}
         conc_max = 0
+        slo_max = 0
         if bok == 1:
             conc_max = 1
-            for n in (2, 4, 8, 16, 32):
+            slo_max = 1
+            n = 1
+            while True:
+                n *= 2
                 progress("concurrency", "running", "执行 %d 路并发请求" % n)
                 t0 = time.perf_counter()
                 with ThreadPoolExecutor(max_workers=n) as ex:
@@ -797,29 +803,33 @@ class PhaseC:
                 wall = time.perf_counter() - t0
                 okn = sum(x[0] for x in res)
                 ctok = sum(max(0, x[1]) for x in res)
-                # 衰减判定: 与 boxbench.sh 同口径 (usage 折算串行基准份数, 无 usage 时退化 wall/n)
+                # SLO 判定: 折算单路速度 = 总完成token/墙钟/路数 (无 usage 退化 200*路数/墙钟)
                 if okn < n:
                     verdict = "fail"
+                    per_tps = 0.0
                 else:
-                    equiv = (ctok / 200.0) if ctok > 0 else float(n)
-                    per = wall / equiv if equiv > 0 else wall
-                    drop = (per - bwall) / bwall * 100 if bwall > 0 else 0
-                    verdict = "ok" if drop < 30 else "degraded"
+                    agg = (ctok / wall) if (ctok > 0 and wall > 0) else (200.0 * n / wall if wall > 0 else 0)
+                    per_tps = agg / n if n else 0
+                    verdict = "ok" if per_tps >= SLO_TPS else "slo_breach"
                 c["c6c7_conc%d" % n] = {"ok": okn, "total": n,
                                         "wall_s": round(wall, 2),
                                         "completion_tokens": ctok,
+                                        "per_tok_s": round(per_tps, 2),
                                         "verdict": verdict}
-                log("C%d(并发%d): %s/%s ok in %.2fs, verdict=%s" % (6 if n == 2 else 7, n,
-                    okn, n, wall, verdict))
+                log("C%d(并发%d): %s/%s ok in %.2fs, 单路≈%.2f tok/s, verdict=%s" % (6 if n == 2 else 7, n,
+                    okn, n, wall, per_tps, verdict))
                 if verdict == "ok":
                     conc_max = n
+                    slo_max = n
                 else:
-                    log("并发 %d 路上探终止 (%s), conc_max=%d" % (n, verdict, conc_max))
+                    log("并发 %d 路上探终止 (%s), conc_max=%d, conc_slo_max=%d" % (n, verdict, conc_max, slo_max))
                     break
         else:
             log("⚠ 单路基准请求失败, 并发阶梯跳过")
         c["conc_max"] = conc_max
-        progress("concurrency", "done", "并发上探结束: 最大无衰减并发 %d 路" % conc_max)
+        c["conc_slo_max"] = slo_max
+        c["slo_tps"] = SLO_TPS
+        progress("concurrency", "done", "并发上探结束: 全成功上限 %d 路 / 舒适共用 (≥%s tok/s) %d 人" % (conc_max, SLO_TPS, slo_max))
         progress("tools", "running", "验证结构化工具调用响应")
         # C8 工具调用
         try:
