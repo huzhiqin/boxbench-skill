@@ -139,8 +139,8 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(result["c6c7_conc2"]["ok"], 2)
             conc_max = result["conc_max"]
             self.assertGreaterEqual(conc_max, 1)
-            # v1.11: 阶梯 32 后继续 ×2（64/128/...）直到破线，mock 服务器极快 → 上探可达 512
-            passed = [n for n in (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
+            # v1.11: 阶梯 32 后继续 ×2（64/128/...）直到破线，mock 服务器极快 → 上探可达 1024/2048
+            passed = [n for n in (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
                       if result.get("c6c7_conc%d" % n, {}).get("verdict") == "ok"]
             self.assertEqual(conc_max, max(passed, default=1))
             # SLO 口径: conc_slo_max 与全成功上限一致（mock 快于 SLO 线时），且 slo_tps 落盘
