@@ -448,5 +448,8 @@ All notable changes to BoxBench Skill will be documented in this file.
 
 ## [1.11.8] - 2026-12-16
 
-### Changed
-- 发布更新（由 release.sh 自动记录，建议手动补充变更明细）
+### Fixed
+- **脚本 `VERSION` 与 skill 版本脱钩**：`bump_version()` 只更新 `skill/SKILL.md` 与两处 README，遗漏 `skill/scripts/boxbench.sh` 内的 `VERSION=`，导致发布后出现「skill 标 1.11.7、脚本自称 1.11.6」的不一致。设备端版本自检（`check_update`）会据此持续误报「云端有新版」，且 `BOXBENCH_SKIP_VERCHECK` 无法绕过该噪音 → 本版将 `VERSION` 对齐到 1.11.8，并按 1.11.7 条目补齐两份 CHANGELOG 的变更明细（发布脚本默认只写「建议手动补充变更明细」占位）
+
+### Note
+- 本次为 v1.11.7 的收尾修正，代码内容与 1.11.7 实质相同，仅统一版本标识与文档
