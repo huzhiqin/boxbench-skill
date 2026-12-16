@@ -2,6 +2,62 @@
 
 All notable changes to BoxBench Skill will be documented in this file.
 
+## [1.11.6] - 2026-12-08
+
+### Added
+- **并发 SLO 升级为双维度（decode + 首字延迟）**。并发阶梯每档改用**流式请求**，同时采集：
+  `usage.completion_tokens`（decode 口径不变，仍禁止用 max_tokens 估算）与**每路 TTFT**（首个 content delta 时刻）。
+  舒适档判定 = 折算单路 ≥`BOXBENCH_SLO_TPS`（默认 16）**且** TTFT 中位 ≤`BOXBENCH_SLO_TTFT`（默认 2.0s）。
+  依据：decode 达标 ≠ 体验舒适——实测并发升高时 continuous batching 的 prefill 排队会让首字从 0.2s 跳到数秒
+  （Qwen3.6：1 路 0.20s / 4 路 0.32s / 8 路中位 1.9s、最大 5.2s），只按 decode 判定会把"点下去干等几秒"的档位误判为舒适。
+- JSON 新增字段：每档 `ttft_median_s` / `ttft_max_s` / `decode_ok` / `ttft_ok`；顶层 `conc_decode_max`（decode 单维度上限）
+  与 `slo_ttft_s`；`conc_baseline.ttft_s`。verdict 细分为 `ok` / `slo_breach_decode` / `slo_breach_ttft` /
+  `slo_breach_both` / `no_usage` / `no_ttft` / `fail`。
+- 报告端：C6 阶梯明细每档展示首字延迟，C7 同时给出「双维度舒适人数 / 仅 decode 达标路数 / 全成功上限」，
+  KPI 卡与结论区「建议共用规模」同步双维度条件。旧 JSON 无 `slo_ttft_s` 时自动退回 decode 单维度口径（向后兼容）。
+
+### Changed
+- 并发请求驱动由「N 个 curl + 管道解析」改为**单进程多线程**（`par_run.py`），消除逐个 fork 进程的启动抖动——
+  同一档位下 TTFT 中位由 0.58s（curl 方案，含进程启动延迟）回到 0.32s（4 路），与独立 TTFT 基准一致。
+
+### Fixed
+- 关闭 v1.11.5 的 Known Limitation：并发首字延迟正式纳入 SLO 判定。
+
+## [1.11.5] - 2026-12-08
+
+### Changed
+- **并发 SLO 默认线由 8 提到 16 tok/s**（`BOXBENCH_SLO_TPS` 默认值，渲染端默认值同步）。
+  依据：8 tok/s ≈ 8~12 汉字/秒，仅为「可读下限」（刚好追上人眼阅读），流式下每 token 间隔 125ms 肉眼可见逐字蹦；
+  16 tok/s（62ms）才接近连续滚动。参照系：云服务 50~100 tok/s、本地 7B 模型 30~60 tok/s。
+  影响：KyserAI(strix-halo) 上 Qwen3.6-35B-A3B 舒适并发 8→**4 人**，gufo-Qwen3.8 4→**2 人**。
+- 渲染端 SLO 文案改为「16 tok/s ≈ 流式连续滚动下限；8 tok/s 仅为可读下限」。
+
+### Known Limitation
+- SLO 仍只约束 decode 速度，**未纳入并发下的首字延迟（TTFT）**。实测 Qwen3.6 在 8 路并发时
+  decode 14.48 tok/s 但 TTFT 中位 4.12s / 最大 5.11s，16 路 TTFT 中位 9.12s / 最大 15.22s
+  （1→4 路仅 0.21→0.25s，8 路起断崖恶化，因 continuous batching 的 prefill 排队）。
+  decode 达标不代表体验舒适，后续版本应把并发档位 TTFT 纳入判定。
+
+## [1.11.4] - 2026-12-08
+
+### Fixed
+- **并发舒适路数虚高一档（重要）**：并发档位采集 `usage.completion_tokens` 的 python 行把 `${i}` 写在单引号内，shell 不展开，
+  所有路都读不存在的 `par_${i}.json` → `completion_tokens=0` → 判定逻辑静默退回 `200*n/wall`（`max_tokens` 上限）估算。
+  实测每路常提前 EOS 只生成 ~134 token，导致 `per_tok_s` 虚高约 49%：
+  KyserAI(strix-halo) 上 Qwen3.6-35B-A3B 的 16 路被误判 10.52 tok/s（真实 6.84 < SLO 8）、gufo 的 8 路误判 9.69（真实 6.49）。
+  修复：路径改用 `sys.argv` 传参；采不到 usage 一律判 `no_usage` 并终止上探，**不再用 max_tokens 估算**；JSON 每档新增 `per_source` 字段。
+  已修正历史数据：Qwen3.6 舒适并发 16→8，gufo 8→4。
+
+## [1.11.3] - 2026-12-08
+
+### Added
+- **C11 视觉自动实测**（boxbench.sh）：阶段C 检测到模型同目录 mmproj 时，自动重启为视觉模式（--mmproj 挂载）、内嵌红蓝测试图问答、结果回填 c11_mmproj 字段，完成后自动恢复文本服务。一次跑完 C1~C12 全部含视觉，无需手工补测。live 看板新增 vision 阶段。
+- **C2 解码速度口径规范化**：C2 前固定 1 次预热请求（不计分，结果记入 c2_warmup 字段），消除服务冷启动对首个计分请求的影响——同设备跨版本/跨天对比不再因预热状态差异出现 20 vs 29 tok/s 的假性波动。
+
+### Fixed
+- C11 实测结果与 fragment 输出流的 JSON 组装（流式输出代替文件重写，避免重定向冲突）
+- 渲染端空数据隐藏（无 NPU 采样平台不再显示 N/A 卡、空利用率表与"未采集"行）
+
 ## [1.11.2] - 2026-12-07
 
 ### Added
