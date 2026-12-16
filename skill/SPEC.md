@@ -87,8 +87,8 @@
 | C3 | 首字延迟 TTFT | prefill + 首步解码 | <1s（短 prompt） |
 | C4 | 长上下文 prefill | ~2000 token 输入 | prefill ≥300 tok/s（prompt_tokens/(总耗时−解码时间)） |
 | C5 | 长上下文解码衰减 | 同 C4 会话的解码速度 | 衰减 <20%（vs C2） |
-| C6 | 并发阶梯明细 | 单路基准（200 max_tokens 同规格请求）后按 2/4/8/16/32 倍增逐档上探，**32 后继续 ×2（64/128/…）直到破线**；每档记录 ok/total、耗时、折算单路 tok/s（per_tok_s = 完成token总量/墙钟/路数，无 usage 退化 200×路数/墙钟） | 记录值（明细项，不单独判定） |
-| C7 | 舒适共用容量 conc_slo_max（+ 全成功上限 conc_max） | SLO 口径上探（v1.11）：每档**全部成功且折算单路 ≥SLO 线**（`BOXBENCH_SLO_TPS`，默认 **8 tok/s** ≈ 开发对话流畅下限，每秒约 5~6 汉字与人阅读速度持平）才继续下一档；首个破线档（有失败或单路 <SLO）的前一档即**舒适共用人数**。conc_max 保留"全部成功"口径作辅助参考（低于 SLO 线仅适合后台/批处理） | conc_slo_max ≥2 即通过；<SLO 线时如实标注"仅适合后台任务"；可调 `BOXBENCH_SLO_TPS` 换算成其他人数口径 |
+| C6 | 并发阶梯明细 | 单路基准（200 max_tokens 同规格请求）后按 2/4/8/16/32 倍增逐档上探，**32 后继续 ×2（64/128/…）直到破线**；每档记录 ok/total、耗时、折算单路 tok/s（per_tok_s = 完成token总量/墙钟/路数，**必须 usage 真实 token，采不到判 no_usage 终止，禁止用 max_tokens 估算**）；v1.11.6 起每档改**流式请求**并同时记录每路 **TTFT**（`ttft_median_s` / `ttft_max_s`） | 记录值（明细项，不单独判定） |
+| C7 | 舒适共用容量 conc_slo_max（+ conc_decode_max / conc_max） | SLO 口径上探（v1.11）：每档**全部成功且双维度 SLO 均达标**才继续下一档——① 折算单路 ≥`BOXBENCH_SLO_TPS`（默认 **16 tok/s** ≈ 流式连续滚动下限；8 tok/s 仅为可读下限）**且** ② TTFT 中位 ≤`BOXBENCH_SLO_TTFT`（v1.11.6，默认 **2.0s**）；首个破线档的前一档即**舒适共用人数**。`conc_decode_max` = 仅看 decode 的上限（首字已超线），`conc_max` = 全成功上限（仅适合后台/批处理） | conc_slo_max ≥2 即通过；无舒适档时如实标注"仅适合后台任务"；可调 `BOXBENCH_SLO_TPS` / `BOXBENCH_SLO_TTFT` 换算其他口径 |
 | C8 | 工具调用 | OpenAI tools API，天气函数样例 | 正确发起调用、参数解析无误 |
 | C9 | 多轮对话 | 3 轮上下文保持测试 | 正确引用第 1 轮信息 |
 | C10 | 显存占用 | 加载后加速卡工具读数 | 记录值（无硬标准） |
