@@ -2,6 +2,26 @@
 
 All notable changes to BoxBench Skill will be documented in this file.
 
+## [1.11.7] - 2026-12-16
+
+### Fixed
+- **NVIDIA 平台适配（首个 CUDA 多卡验证机型：联想 AI Box / 双 RTX 5060 Ti 16G / 驱动 580.196.11 / CUDA 13.0）**。原脚本隐含摩尔线程假设，在 N 卡上采集全线失真：
+  - 加速卡指纹只认 `mthreads-gmi`，N 卡回退到 `/dev/dri` 仅得到 `card0 card1`，型号/显存/驱动全丢 → 新增 `nvidia-smi` 分支，逐卡输出「GPU0 RTX 5060 Ti mem=16311MiB (driver 580.196.11)」并附 `count=` 与 `cuda_version` 字段
+  - 硬件分档只取第一张卡显存（`head -1`），双 16G 被误判 **D3（15G）**；实际合计 32G 应为 **D4** → 改为多卡求和后分档
+  - C10 显存采集同样只认 `mthreads-gmi`，N 卡返回空串导致报告写「显存数据未返回」→ 补 `nvidia-smi` 分支，多卡用 `+` 连接
+- **引擎名整段污染报告**：`--version` 输出形如 `version: 1.1.1-dev (build 1, commit ef7927c) built with GNU 15.2.0 for Linux x86_64`，被原样写入 `engine_name` → 解析为 `llama.cpp (v1.1.1-dev, commit ef7927c)`，解析失败时回退原文
+- **阶段 E 误判「OpenClaw 未安装」**（两处独立原因）：
+  - 非交互 SSH shell 的 `PATH` 不含 `~/.local/bin`，已装好的 openclaw 被漏检并触发重复安装 → 探测前补齐 `~/.local/node/bin`、`~/.local/bin`、`~/.npm-global/bin`，其中 **node 目录必须在前**：openclaw 的 shebang 是 `#!/usr/bin/env node`，node 不在 PATH 时报 `env: 'node': No such file or directory` 而非「找不到命令」，极易误判为 openclaw 损坏
+  - `pgrep -fc "openclaw"` 会匹配到 pgrep 自身，且部分环境返回多行（`0\n0`）导致 bash 整数比较报错 → 改为 `pgrep -f | grep -v ^$$ | wc -l` 并做非数字兜底
+- `accel_tool` 探测顺序改为 `nvidia-smi` 优先于 `mthreads-gmi`
+
+### Added
+- 经验库新增 `llama.cpp-cuda-nvidia` 平台条目：10 条已踩坑 + 7 条可用做法 + 基线数据
+- 核心基线：**Qwen3.6-35B-A3B（IQ4_XS 17G，`-ngl 99`）decode 117.5 tok/s / prefill 1960 tok/s；3.8-Flash-Next（IQ3_S 78G，仅 25 层入显存）decode 13.4 tok/s——同机差距 8.8 倍**。能否跑快取决于整个模型装不装得进显存，与参数量无关
+
+### Note
+- 阶段 E 需 OpenClaw Gateway 在线；仅安装 CLI 不足以执行 E2~E6，按实情记为跳过，不计入通过率
+
 ## [1.11.6] - 2026-12-08
 
 ### Added
