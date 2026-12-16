@@ -25,7 +25,7 @@
 #     BOX_AGENT_AUTOINSTALL=0  关闭 OpenClaw 自动安装 (默认: Linux 未装时自动 install.sh 安装)
 # 产出: ./boxbench_results_{YYYYMMDD_HHMMSS}.json (stdout 输出路径)
 # =============================================================
-VERSION="1.11.2"
+VERSION="1.11.6"
 SPEC_VERSION="1.8"
 OUT="boxbench_results_$(date +%Y%m%d_%H%M%S).json"
 # 运行日志落盘 (过程留痕: 每步时间戳, 供复核/复盘/证明真实执行)
@@ -84,7 +84,7 @@ PYLIVE
 }
 skip_model_steps() {
   local step
-  for step in decode context concurrency tools memory resources latency agent; do
+  for step in decode context concurrency tools memory resources latency vision agent; do
     progress "$step" skipped "$1"
   done
 }
@@ -260,11 +260,20 @@ PYHW
     if command -v mthreads-gmi >/dev/null 2>&1; then
       # 跳过表头行(NR>2), 拼产品名+显存
       ACC=$(mthreads-gmi 2>/dev/null | awk 'NR>2 && NF>4 {print $2" mem="$5}' | grep -vE '^Name|^Type|^mem= *$' | paste -sd' ' -)
+    elif command -v nvidia-smi >/dev/null 2>&1; then
+      # NVIDIA 多卡: 逐卡列 "型号 mem=总显存MiB (driver XXX)"
+      ACC=$(nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader,nounits 2>/dev/null \
+            | awk -F', *' '{printf "GPU%s %s mem=%sMiB (driver %s) ", $1,$2,$3,$4}' | sed 's/ *$//')
+      NG=$(nvidia-smi --list-gpus 2>/dev/null | wc -l)
+      [ -n "$ACC" ] && ACC="$ACC; count=$NG"
+      # CUDA 版本单独记字段
+      CUDA_V=$(nvidia-smi 2>/dev/null | awk -F'CUDA Version: ' '/CUDA Version/{print $2; exit}' | tr -d ' ')
+      echo ",\"cuda_version\":\"${CUDA_V:-N/A}\""
     fi
     [ -z "$ACC" ] && ACC=$(ls /dev/dri 2>/dev/null | paste -sd' ' -)
     ACC=$(echo "$ACC" | tr -d '\t\r\n|' | tr -s ' ')
     echo ",\"accelerator\":\"$ACC\""
-    echo ",\"accel_tool\":\"$(command -v mthreads-gmi nvidia-smi npu-smi 2>/dev/null | head -1)\""
+    echo ",\"accel_tool\":\"$(command -v nvidia-smi mthreads-gmi npu-smi 2>/dev/null | head -1)\""
     echo ",\"load\":\"$(uptime | awk -F'load average:' '{print $2}')\""
     echo "}"
   } >> "$TMPD/out.json"
@@ -331,6 +340,17 @@ phase_collect() {
     IDLE_T1=$(date +%s.%N)
     # C2: 解码速度(短输入,关思考) — tok/s 以 API usage.completion_tokens 为准(引擎统计口径)
     # v1.9: 流式 chunk 计时补峰值口径（1s 滑动窗口最大瞬时速度），与 Windows 采集端对齐
+    # v1.11.3 口径规范化: C2 前固定 1 次预热请求(60 tok, 不计分)——消除服务冷启动
+    # (JIT/缓存/调度器爬坡) 对首个计分请求的影响; 预热消耗记入 warmup 字段供复核
+    progress decode running "预热请求（1 次，不计分）"
+    WARM_T0=$(date +%s.%N)
+    curl -s --max-time 120 "$API/v1/chat/completions" -H 'Content-Type: application/json' -d '{
+      "messages":[{"role":"user","content":"你好，请回复： ready"}],
+      "max_tokens":60,"stream":false,"chat_template_kwargs":{"enable_thinking":false}}' \
+      -o "$TMPD/warmup.json" 2>/dev/null
+    WARM_T1=$(date +%s.%N)
+    WARM_OK=$(python3 -c "import json; d=json.load(open('$TMPD/warmup.json')); print(1 if d['choices'][0]['message']['content'] else 0)" 2>/dev/null || echo 0)
+    echo ",\"c2_warmup\":{\"ok\":$WARM_OK,\"wall_s\":$(echo "$WARM_T1 $WARM_T0" | awk '{printf "%.2f",$1-$2}')}"
     progress decode running "请求短输入生成（流式），采集 usage + 峰值/均值速度"
     T0=$(date +%s.%N)
     curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' -d '{
@@ -393,7 +413,7 @@ except Exception:
     print("\"prompt_tokens\":-1,\"completion_tokens\":-1")'),\"reply_len\":$(echo "$R1" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["choices"][0]["message"].get("content","")))' 2>/dev/null || echo -1),$(python3 -c "
 import json
 d = json.load(open('$TMPD/c2_stream.json'))
-print('\"speed_peak_tps\":%s,\"speed_mean_tps\":%s,\"speed_method\":\"流式 chunk 计时；峰值=1s 滑动窗口最大瞬时速度，均值=chunk 跨度均速\",\"speed_chunks\":%s' % (d.get('peak'), d.get('mean'), d.get('chunks')))
+print('\"speed_peak_tps\":%s,\"speed_mean_tps\":%s,\"speed_method\":\"流式 chunk 计时；峰值=1s 滑动窗口最大瞬时速度，均值=chunk 跨度均速\",\"speed_chunks\":%s' % (json.dumps(d.get('peak')), json.dumps(d.get('mean')), json.dumps(d.get('chunks'))))
 " 2>/dev/null || echo '\"speed_peak_tps\":null,\"speed_mean_tps\":null'),\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
     # C4/C5: 长上下文
     progress decode done "短输入生成采集结束，结果写入原始 JSON"
@@ -492,77 +512,173 @@ PYEOF
 )"
     progress context done "长输入+C5 分段采集结束"
     # C6/C7: 并发能力上探 (v1.11, SLO 口径): 单路基准 → 2/4/8/16/32 倍增阶梯 → 32 后 ×2 继续
-    # 上探直到 (a) 有失败请求 或 (b) 折算单路速度 < SLO 线 (BOXBENCH_SLO_TPS, 默认 8 tok/s 舒适共用线)
-    # conc_max = 破线前一档; conc_slo_max = 折算单路 ≥SLO 的最大路数 (决定"舒适共用人数")
+    # 上探直到 (a) 有失败请求 或 (b) 双维度 SLO 任一破线
+    # v1.11.5: decode 线默认 16 tok/s —— 8 tok/s 只是「可读下限」(≈8~12 汉字/秒，刚好追上人眼阅读)，
+    #   流式下每 token 间隔 125ms 肉眼可见逐字蹦；16 tok/s(62ms) 才接近连续滚动。参照: 云服务 50~100、本地 7B 30~60。
+    # v1.11.6: **双维度 SLO** —— decode 达标 ≠ 体验舒适。每路改流式请求，同时采
+    #   usage.completion_tokens（decode 口径不变）与每路 TTFT（首个 content delta 时刻）。
+    #   舒适档 = 折算单路 ≥SLO_TPS **且** TTFT 中位 ≤SLO_TTFT（默认 2.0s）。
+    #   实测依据: Qwen3.6 在 8 路时 decode 14.5 tok/s 但 TTFT 中位 4.12s（1→4 路仅 0.21→0.25s），
+    #   断崖来自 continuous batching 的 prefill 排队 —— 只看 decode 会把这种档位误判为舒适。
+    # conc_max = 全成功上限; conc_decode_max = decode 单维度上限; conc_slo_max = 双维度舒适上限
     progress context done "长输入+C5 分段采集完成"
-    SLO_TPS="${BOXBENCH_SLO_TPS:-8}"
-    progress concurrency running "并发阶梯上探 (SLO ${SLO_TPS} tok/s): 2/4/8/16/32 → 64/128 逐档倍增"
-    # 单路基准请求 (与阶梯同规格: 200 max_tokens 生成), 作为衰减判定基准
+    SLO_TPS="${BOXBENCH_SLO_TPS:-16}"
+    SLO_TTFT="${BOXBENCH_SLO_TTFT:-2.0}"
+    progress concurrency running "并发阶梯上探 (SLO: 单路 ≥${SLO_TPS} tok/s 且 首字 ≤${SLO_TTFT}s): 2/4/8/16/32 → 64/128"
+    # 并发请求驱动: 单进程多线程同时发起 N 路流式请求（避免逐个 fork curl 的启动抖动）
+    #   每路记录 ok / TTFT(首个 content delta) / usage.completion_tokens，写 par_${N}_${i}.json
+    cat > "$TMPD/par_run.py" << 'PYEOF'
+import sys, json, time, threading, urllib.request
+n = int(sys.argv[1]); api = sys.argv[2]; outdir = sys.argv[3]
+def worker(i):
+    body = json.dumps({"messages": [{"role": "user", "content": "请写200字短文，主题编号%d：介绍一项工业技术" % i}],
+                       "max_tokens": 200, "stream": True, "stream_options": {"include_usage": True},
+                       "chat_template_kwargs": {"enable_thinking": False}}).encode()
+    req = urllib.request.Request(api + "/v1/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time(); first = last = None; usage = None; nchunk = 0
+    try:
+        r = urllib.request.urlopen(req, timeout=380)
+        for line in r:
+            if not line.startswith(b"data:"):
+                continue
+            s = line[5:].strip()
+            if s == b"[DONE]":
+                break
+            try:
+                d = json.loads(s)
+            except Exception:
+                continue
+            if d.get("usage"):
+                usage = d["usage"]
+            ch = d.get("choices") or []
+            if ch and (ch[0].get("delta") or {}).get("content"):
+                now = time.time()
+                nchunk += 1
+                if first is None:
+                    first = now
+                last = now
+        rec = {"ok": 1 if nchunk > 0 else 0,
+               "ttft_s": round(first - t0, 3) if first else None,
+               "decode_s": round(last - first, 3) if (first and last and last > first) else 0,
+               "completion_tokens": (usage or {}).get("completion_tokens", -1),
+               "chunks": nchunk}
+    except Exception as e:
+        rec = {"ok": 0, "ttft_s": None, "decode_s": 0, "completion_tokens": -1, "chunks": 0,
+               "error": str(e)[:200]}
+    try:
+        json.dump(rec, open("%s/par_%d_%d.json" % (outdir, n, i), "w"))
+    except Exception:
+        pass
+ts = [threading.Thread(target=worker, args=(i,)) for i in range(1, n + 1)]  # 1-based: 文件名 par_${N}_${i}.json 与聚合/基准读取一致
+T0 = time.time()
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+print("%.3f" % (time.time() - T0))
+PYEOF
+    # 档位聚合器: 读本档全部 per-route 结果 → verdict + 折算单路 + TTFT 中位/最大
+    cat > "$TMPD/par_agg.py" << 'PYEOF'
+import sys, json, glob, statistics
+n = int(sys.argv[1]); wall = float(sys.argv[2]); slo_tps = float(sys.argv[3]); slo_ttft = float(sys.argv[4]); tmpd = sys.argv[5]
+files = sorted(glob.glob("%s/par_%d_*.json" % (tmpd, n)))
+ok = 0; ctok = 0; ttfts = []
+for f in files:
+    try:
+        d = json.load(open(f))
+    except Exception:
+        continue
+    if d.get("ok"):
+        ok += 1
+        t = d.get("completion_tokens") or -1
+        if t > 0:
+            ctok += t
+        if d.get("ttft_s") is not None:
+            ttfts.append(float(d["ttft_s"]))
+med = statistics.median(ttfts) if ttfts else None
+mx = max(ttfts) if ttfts else None
+per = (ctok / wall / n) if (ok == n and ctok > 0 and wall > 0) else 0.0
+d_ok = 1 if (ok == n and ctok > 0 and per >= slo_tps) else 0
+t_ok = 1 if (med is not None and med <= slo_ttft) else 0
+if len(files) < n or ok < n:
+    verdict = "fail"
+elif ctok <= 0:
+    verdict = "no_usage"
+elif med is None:
+    verdict = "no_ttft"
+elif d_ok and t_ok:
+    verdict = "ok"
+elif not d_ok and not t_ok:
+    verdict = "slo_breach_both"
+elif not d_ok:
+    verdict = "slo_breach_decode"
+else:
+    verdict = "slo_breach_ttft"
+print(verdict, "%.2f" % per,
+      ("%.3f" % med) if med is not None else "null",
+      ("%.3f" % mx) if mx is not None else "null",
+      ok, ctok, d_ok, t_ok)
+PYEOF
+    # 单路基准请求 (与阶梯同规格: 200 max_tokens 生成, 流式), 作为衰减判定基准
     T0=$(date +%s.%N)
-    curl -s --max-time 380 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-      -d '{"messages":[{"role":"user","content":"请写200字短文，主题编号0：介绍一项工业技术"}],"max_tokens":200,"stream":false,"chat_template_kwargs":{"enable_thinking":false}}' \
-      -o "$TMPD/par_0.json"
+    BASE_WALL=$(python3 "$TMPD/par_run.py" 1 "$API" "$TMPD" 2>/dev/null || echo 0)
     T1=$(date +%s.%N)
-    BASE_OK=$(python3 -c "import json; json.load(open('$TMPD/par_0.json'))['choices'][0]['message']['content']" 2>/dev/null && echo 1 || echo 0)
-    BASE_TOK=$(python3 -c 'import json; print(json.load(open("'$TMPD'/par_0.json")).get("usage",{}).get("completion_tokens",-1))' 2>/dev/null || echo -1)
-    BASE_WALL=$(echo "$T1 $T0" | awk '{printf "%.2f",$1-$2}')
-    echo ",\"conc_baseline\":{\"ok\":$BASE_OK,\"wall_s\":$BASE_WALL,\"completion_tokens\":$BASE_TOK,\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
+    BASE_OK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ok",0))' "$TMPD/par_1_1.json" 2>/dev/null || echo 0)
+    BASE_TOK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("completion_tokens",-1))' "$TMPD/par_1_1.json" 2>/dev/null || echo -1)
+    BASE_TTFT=$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("ttft_s"); print("%.3f" % v if v is not None else "null")' "$TMPD/par_1_1.json" 2>/dev/null || echo null)
+    [ "${BASE_WALL:-0}" = 0 ] && BASE_WALL=$(echo "$T1 $T0" | awk '{printf "%.2f",$1-$2}')
+    echo ",\"conc_baseline\":{\"ok\":$BASE_OK,\"wall_s\":$BASE_WALL,\"completion_tokens\":$BASE_TOK,\"ttft_s\":$BASE_TTFT,\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
     CONC_MAX=0
     SLO_MAX=0
+    DECODE_MAX=0
     if [ "$BASE_OK" = 1 ]; then
-      CONC_MAX=1; SLO_MAX=1
+      CONC_MAX=1; SLO_MAX=1; DECODE_MAX=1
       # 阶梯: 2..32 固定档, 之后 ×2 继续 (64/128/256) 直到破线
       N=1
       while :; do
         if [ $N -lt 32 ]; then N=$((N*2)); else N=$((N*2)); fi
-        progress concurrency running "执行 ${N} 路并发请求"
+        progress concurrency running "执行 ${N} 路并发请求（流式，同时采 decode 与首字延迟）"
         T0=$(date +%s.%N)
-        CUR_PIDS=""
-        for i in $(seq 1 $N); do
-          curl -s --max-time 380 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-            -d "{\"messages\":[{\"role\":\"user\",\"content\":\"请写200字短文，主题编号${i}：介绍一项工业技术\"}],\"max_tokens\":200,\"stream\":false,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
-            -o "$TMPD/par_${i}.json" &
-          CUR_PIDS="$CUR_PIDS $!"
-        done
-        wait $CUR_PIDS
+        WALLN=$(python3 "$TMPD/par_run.py" "$N" "$API" "$TMPD" 2>/dev/null || echo 0)
         T1=$(date +%s.%N)
-        OKN=0; CTOK=0
-        for i in $(seq 1 $N); do
-          if python3 -c "import json; json.load(open('$TMPD/par_${i}.json'))['choices'][0]['message']['content']" 2>/dev/null; then
-            OKN=$((OKN+1))
-            T=$(python3 -c 'import json; print(json.load(open("'$TMPD'/par_${i}.json")).get("usage",{}).get("completion_tokens",-1))' 2>/dev/null || echo -1)
-            [ "$T" -gt 0 ] 2>/dev/null && CTOK=$((CTOK+T))
-          fi
-        done
-        WALLN=$(echo "$T1 $T0" | awk '{printf "%.2f",$1-$2}')
-        # SLO 判定: 折算单路速度 = 完成token总量/墙钟 (有 usage 精确; 无 usage 退化 200*路数/墙钟)
-        # conc_max 保留旧口径 (全部成功即计入), conc_slo_max 按 ≥SLO_TPS 判定
-        read -r VERDICT PERTPS <<< "$(python3 -c "
-ok=$OKN; n=$N; wall=$WALLN; ctok=$CTOK
-if ok < n:
-    print('fail 0')
-else:
-    tps = (ctok/wall) if ctok > 0 else (200.0*n/wall)
-    per = tps/n
-    print('ok %.2f' % per if per >= $SLO_TPS else 'slo_breach %.2f' % per)")"
-        echo ",\"c6c7_conc${N}\":{\"ok\":$OKN,\"total\":$N,\"wall_s\":$WALLN,\"completion_tokens\":$CTOK,\"per_tok_s\":${PERTPS:-0},\"verdict\":\"$VERDICT\",\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
+        [ "${WALLN:-0}" = 0 ] && WALLN=$(echo "$T1 $T0" | awk '{printf "%.2f",$1-$2}')
+        # v1.11.4: 路径一律用 sys.argv / 独立脚本传参，禁止把 $TMPD/par_${i}.json 拼进 python 源码字符串
+        # （旧写法把 ${i} 留在单引号内 → shell 不展开 → 所有路都读不存在的字面量文件 → usage 全丢）
+        # SLO 判定: 折算单路速度 = 完成token总量/墙钟/路数（**必须用 usage 真实 token**）
+        # v1.11.4: 采不到 usage 一律判 no_usage 并终止上探，不再用 max_tokens(200) 估算
+        #   —— 实测每路常提前 EOS 只生成 ~134 token，用 200 会把 per_tok_s 虚高 ~49%，
+        #      曾把 Qwen3.6 的 16 路(真实 7.25)误判为达标(10.52)，舒适并发虚高一档。
+        # v1.11.6: 增加 TTFT 维度，verdict 细分为 ok / slo_breach_decode / slo_breach_ttft / slo_breach_both
+        read -r VERDICT PERTPS TTFTMED TTFTMAX OKN CTOK DOK TOK <<< "$(python3 "$TMPD/par_agg.py" "$N" "$WALLN" "$SLO_TPS" "$SLO_TTFT" "$TMPD" 2>/dev/null || echo "fail 0 null null 0 0 0 0")"
+        echo ",\"c6c7_conc${N}\":{\"ok\":${OKN:-0},\"total\":$N,\"wall_s\":$WALLN,\"completion_tokens\":${CTOK:-0},\"per_tok_s\":${PERTPS:-0},\"per_source\":\"usage(stream)\",\"ttft_median_s\":${TTFTMED:-null},\"ttft_max_s\":${TTFTMAX:-null},\"decode_ok\":${DOK:-0},\"ttft_ok\":${TOK:-0},\"verdict\":\"$VERDICT\",\"npu\":$(util_summarize "$T0" "$T1" "$UTILF")}"
+        [ "${DOK:-0}" = 1 ] && DECODE_MAX=$N
         if [ "$VERDICT" = "ok" ]; then
           CONC_MAX=$N
           SLO_MAX=$N
         else
-          if [ "$VERDICT" = "slo_breach" ]; then
-            log "并发 ${N} 路全部成功但折算单路 ${PERTPS} tok/s < SLO ${SLO_TPS}, 上探终止 (conc_slo_max=$SLO_MAX)"
-          else
-            log "并发 ${N} 路有失败请求, 上探终止 (conc_max=$CONC_MAX, conc_slo_max=$SLO_MAX)"
-          fi
+          case "$VERDICT" in
+            slo_breach_decode)
+              log "并发 ${N} 路全部成功但折算单路 ${PERTPS} tok/s < SLO ${SLO_TPS}（首字中位 ${TTFTMED}s 达标），上探终止 (conc_slo_max=$SLO_MAX)" ;;
+            slo_breach_ttft)
+              log "并发 ${N} 路 decode 达标(${PERTPS} tok/s) 但首字中位 ${TTFTMED}s > SLO ${SLO_TTFT}s（prefill 排队），上探终止 (conc_slo_max=$SLO_MAX, conc_decode_max=$DECODE_MAX)" ;;
+            slo_breach_both)
+              log "并发 ${N} 路双维度均破线: 单路 ${PERTPS} tok/s < ${SLO_TPS} 且 首字 ${TTFTMED}s > ${SLO_TTFT}s，上探终止 (conc_slo_max=$SLO_MAX)" ;;
+            no_usage)
+              log "⚠ 并发 ${N} 路未采到 usage.completion_tokens，无法判定 SLO（拒绝用 max_tokens 估算），上探终止 (conc_slo_max=$SLO_MAX)" ;;
+            no_ttft)
+              log "⚠ 并发 ${N} 路未采到首字时间（流式无 content delta），无法做双维度判定，上探终止 (conc_slo_max=$SLO_MAX)" ;;
+            *)
+              log "并发 ${N} 路有失败请求, 上探终止 (conc_max=$CONC_MAX, conc_slo_max=$SLO_MAX)" ;;
+          esac
           break
         fi
       done
     else
       log "⚠ 单路基准请求失败, 并发阶梯跳过"
     fi
-    echo ",\"conc_max\":$CONC_MAX,\"conc_slo_max\":$SLO_MAX,\"slo_tps\":$SLO_TPS"
-    progress concurrency done "并发上探结束: 全成功上限 ${CONC_MAX} 路 / 舒适共用 (≥${SLO_TPS} tok/s) ${SLO_MAX} 人"
+    echo ",\"conc_max\":$CONC_MAX,\"conc_slo_max\":$SLO_MAX,\"conc_decode_max\":$DECODE_MAX,\"slo_tps\":$SLO_TPS,\"slo_ttft_s\":$SLO_TTFT"
+    progress concurrency done "并发上探结束: 全成功 ${CONC_MAX} 路 / decode 达标 ${DECODE_MAX} 路 / 双维度舒适 ${SLO_MAX} 人 (≥${SLO_TPS} tok/s 且 首字 ≤${SLO_TTFT}s)"
     progress tools running "验证 function calling 响应"
     TR=$(curl -s --max-time 100 "$API/v1/chat/completions" -H 'Content-Type: application/json' -d '{
       "messages":[{"role":"user","content":"北京现在天气怎么样？请帮我查一下"}],
@@ -585,6 +701,11 @@ else:
     if [ "$MOK" = 1 ]; then progress memory done "设备编号召回结束"; else progress memory failed "设备编号未正确召回，详见原始 JSON"; fi
     progress resources running "读取加速器显存"
     VMEM=$(mthreads-gmi 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && NF>4 {print $5; exit}')
+    if [ -z "$VMEM" ] && command -v nvidia-smi >/dev/null 2>&1; then
+      # NVIDIA: 逐卡 "已用/总量 MiB", 多卡用 + 连接
+      VMEM=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null \
+             | awk -F', *' '{printf "%s/%sMiB", $1,$2}' | paste -sd'+' - )
+    fi
     echo ",\"c10_vram\":\"$VMEM\""
     # C3: 首字延迟 TTFT
     if [ -n "$VMEM" ]; then progress resources done "显存数据采集结束"; else progress resources skipped "当前管理工具未返回显存数据"; fi
@@ -617,7 +738,9 @@ try:
     ts=[float(p[3]) for p in us if len(p)>=4 and float(p[3])>=0]
     print(max(ts) if ts else -1)
 except Exception: print(-1)")"
-    # C11 视觉能力自适应提示 (v1.11.2): 模型目录有 mmproj* = 具备视觉条件
+    # C11 视觉能力自适应 (v1.11.3 方案2: 检测到 mmproj 自动重启带视觉服务实测)
+    # 流程: 模型目录有 mmproj* → 停服务 → 带 --mmproj 重启 → base64 图片问答 → 回填 c11_mmproj
+    #       → 再重启回纯文本模式(不污染 multi 顺序的下一模型/ctxtest); 失败降级为 c11_hint
     python3 -c "
 import json, os, glob
 mmp = []
@@ -626,9 +749,76 @@ if mp:
     d = os.path.dirname(mp)
     mmp = sorted(glob.glob(os.path.join(d,'mmproj*')) + glob.glob(os.path.join(d,'*/mmproj*')))
 if mmp:
-    print(',\"c11_hint\":{\"detected\":true,\"mmproj\":%s,\"note\":\"检测到视觉编码器附件，设备具备视觉多模态条件；当前服务未挂载 mmproj，可用 --mmproj 重启服务后单独测 C11\"}' % json.dumps([os.path.basename(x) for x in mmp]))
+    print(',\"c11_hint\":{\"detected\":true,\"mmproj\":%s}' % json.dumps([os.path.basename(x) for x in mmp]))
 else:
-    print(',\"c11_hint\":{\"detected\":false,\"note\":\"未检测到 mmproj 视觉编码器附件，当前无视觉多模态条件（后期新增视觉模型后重跑本测试即可自动识别）\"}')" 2>/dev/null || echo ',\"c11_hint\":{\"detected\":false}'
+    print(',\"c11_hint\":{\"detected\":false,\"note\":\"未检测到 mmproj 视觉编码器附件，当前无视觉多模态条件（后期新增视觉模型后重跑本测试即可自动识别）\"}')" > "$TMPD/c11_hint.json" 2>/dev/null || echo '{"c11_hint":{"detected":false}}' > "$TMPD/c11_hint.json"
+    C11_MMP=$(python3 -c "import json,os,glob; mp=os.environ.get('BB_MPATH',''); m=sorted(glob.glob(os.path.join(os.path.dirname(mp),'mmproj*'))+glob.glob(os.path.join(os.path.dirname(mp),'*/mmproj*'))) if mp else []; print(m[0] if m else '')" 2>/dev/null)
+    if [ -n "$C11_MMP" ]; then
+      progress vision running "检测到 mmproj，重启为视觉模式实测 C11（完成后自动恢复文本模式）"
+      UTIL_VIS_T0=$(date +%s.%N)
+      stop_model_service
+      # 带 mmproj 重启 (其余参数与主服务一致; 供 docker 包装等自定义引擎时退化为直接调用)
+      export LD_LIBRARY_PATH="$ENGINE_LIB:$LD_LIBRARY_PATH"
+      setsid "$ENGINE" -m "$MPATH" --mmproj "$C11_MMP" -dev 0 -ngl 999 \
+        --host 0.0.0.0 --port "$PORT" --jinja --ctx-size 8192 \
+        > /tmp/boxbench_server_$PORT.log 2>&1 < /dev/null &
+      C11_READY=-1
+      for i in $(seq 1 60); do
+        curl -s --max-time 3 "$API/health" 2>/dev/null | grep -q '"ok"' && { C11_READY=1; break; }
+        sleep 5
+      done
+      if [ "$C11_READY" = 1 ]; then
+        # 内嵌测试图: 128x64 左红右蓝 PNG (base64, zlib 手工编码, 无外部依赖)
+        C11_IMG_B64="iVBORw0KGgoAAAANSUhEUgAAAIAAAABACAIAAABdtOgoAAAAwElEQVR4nO3RQQnAQADEwCo5JfWv4sRURB9hYSAKMs89Z7rz3ume/CCAfiKA4fKDAPqJAIYDAADAdPlBAP1EAMMBAABguvwggH4igOEAAAAwXX4QQD8RwHAAAACYLj8IoJ8IYDgAAABMlx8E0E8EMBwAAACmyw8C6CcCGA4AAADT5QcB9BMBDAcAAIDp8oMA+okAhgMAAMB0+UEA/UQAwwEAAGC6/CCAfiKA4QAAADBdfhBAPxHAcAAAAJguP/izD1bw4h0+LUWmAAAAAElFTkSuQmCC"
+        echo "$C11_IMG_B64" | base64 -d > "$TMPD/c11_test.png" 2>/dev/null
+        C11_B64=$(base64 "$TMPD/c11_test.png" 2>/dev/null | tr -d '\n')
+        C11R=$(python3 - "$C11_B64" << PYC11 2>/dev/null
+import json, sys, time, urllib.request
+b64 = sys.argv[1]
+t0 = time.time()
+req = urllib.request.Request("$API/v1/chat/completions",
+  data=json.dumps({"messages":[{"role":"user","content":[
+    {"type":"text","text":"这张图片左右两部分各是什么颜色？只回答颜色。"},
+    {"type":"image_url","image_url":{"url":"data:image/png;base64," + b64}}]}],
+    "max_tokens":50,"stream":False,"chat_template_kwargs":{"enable_thinking":False}}).encode(),
+  headers={"Content-Type":"application/json"})
+r = json.load(urllib.request.urlopen(req, timeout=150))
+wall = time.time() - t0
+c = (r["choices"][0]["message"].get("content") or "").strip()
+u = r.get("usage") or {}
+# 判定: 左红右蓝图, 模型答案含任一正确颜色即视为看图成功(部分模型简答"红色"只描述一侧)
+cl = c.lower()
+ok = 1 if (("红" in c or "red" in cl) or ("蓝" in c or "blue" in cl)) else 0
+print(json.dumps({"val": c[:60], "ok": ok, "wall_s": round(wall,2),
+  "prompt_tokens": u.get("prompt_tokens",-1), "completion_tokens": u.get("completion_tokens",-1)}, ensure_ascii=False))
+PYC11
+)
+        if [ -n "$C11R" ]; then
+          # 流式输出 c11_mmproj (不重写 fragment 文件——外层重定向仍打开, 重写会破坏 JSON)
+          echo ",\"c11_mmproj\":$(echo "$C11R" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["mmproj"]="'"$(basename "$C11_MMP")"'"; d["method"]="服务以 --mmproj 重启后 base64 图片问答实测（红蓝识别）"; print(json.dumps(d,ensure_ascii=False))')"
+          log "C11 视觉实测完成: $(echo "$C11R" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("val",""))' 2>/dev/null)"
+        else
+          log "⚠ C11 视觉请求失败，保留探测提示"
+        fi
+        UTIL_VIS_T1=$(date +%s.%N)
+      else
+        log "⚠ C11 视觉服务启动超时，保留探测提示"
+      fi
+      progress vision done "C11 视觉项结束，恢复文本服务"
+      # 恢复纯文本服务（不影响 multi 下一模型——它本来就会 stop+start）
+      stop_model_service
+      setsid "$ENGINE" -m "$MPATH" -dev 0 -ngl 999 \
+        --host 0.0.0.0 --port "$PORT" --jinja --ctx-size 8192 \
+        > /tmp/boxbench_server_$PORT.log 2>&1 < /dev/null &
+      for i in $(seq 1 60); do
+        curl -s --max-time 3 "$API/health" 2>/dev/null | grep -q '"ok"' && break
+        sleep 5
+      done
+    fi
+    # c11_hint: 检测到 mmproj 时不再重复输出 hint（实测结果已流式输出），仅无 mmproj 时输出探测说明
+    if [ -z "$C11_MMP" ]; then
+      python3 -c "import json; print(',\"c11_hint\":' + json.dumps(json.load(open('$TMPD/c11_hint.json')).get('c11_hint',{})))" 2>/dev/null
+    fi
     echo "}"
   } > "$TMPD/phasec_fragment.json"
   # Correct execution status when API responses are missing or incomplete.
@@ -649,6 +839,13 @@ PYLIVE
 
 # ---------- 服务生命周期 (multi 模式用) ----------
 stop_model_service() {
+  # 容器化引擎场景: pkill 打不到容器内进程, 允许用 BOX_STOP_CMD 指定停止命令
+  #   例: BOX_STOP_CMD="docker rm -f boxbench-llama"
+  #   不先清掉残留容器会让健康探测"秒通" → 误判加载 0s → 后续请求全部失败
+  if [ -n "${BOX_STOP_CMD:-}" ]; then
+    sh -c "$BOX_STOP_CMD" >/dev/null 2>&1
+    log "已执行 BOX_STOP_CMD: $BOX_STOP_CMD"
+  fi
   # 停掉占用 BOX_PORT 的 llama-server
   pkill -f "llama-server.*--port $PORT" 2>/dev/null
   # 等待端口释放 (最多60s)
@@ -694,7 +891,19 @@ collect_engine_info() {
   if command -v "$ENGINE" >/dev/null 2>&1; then
     local VOUT
     VOUT=$(LD_LIBRARY_PATH="$ENGINE_LIB:${LD_LIBRARY_PATH:-}" timeout 10 "$ENGINE" --version 2>&1 | head -2 | tr '\n' ' ')
-    [ -n "$VOUT" ] && ENAME="$VOUT"
+    if [ -n "$VOUT" ]; then
+      # llama.cpp 的 --version 形如 "version: 1.1.1-dev (build 1, commit ef7927c) built with ..."
+      # 直接整段当引擎名会让报告出现一长串编译信息, 这里解析成 "llama.cpp (v1.1.1-dev, commit ef7927c)"
+      local VNUM VCOMMIT
+      VNUM=$(echo "$VOUT" | grep -oE 'version: *[0-9][^ )]*' | head -1 | sed 's/version: *//')
+      VCOMMIT=$(echo "$VOUT" | grep -oE 'commit [0-9a-f]{6,}' | head -1 | sed 's/commit //')
+      if [ -n "$VNUM" ]; then
+        ENAME="llama.cpp (v${VNUM}${VCOMMIT:+, commit ${VCOMMIT}})"
+        EBUILD="commit ${VCOMMIT:-unknown}"
+      else
+        ENAME="$VOUT"
+      fi
+    fi
   fi
   # 构建标识从引擎目录名/版本文件猜
   EBUILD=$(basename "$(dirname "$(dirname "$ENGINE")")" 2>/dev/null)
@@ -746,7 +955,8 @@ phase_classify() {
     [ -n "$V" ] && [ "$V" -gt 0 ] 2>/dev/null && ACC_MEM_GB=$(( V / 1024 ))
   fi
   if command -v nvidia-smi >/dev/null 2>&1; then
-    V=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
+    # 多卡合计显存 (双 16G 应判 D4=32G, 不能只取第一张卡的 15G 判成 D3)
+    V=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END{print s}')
     [ -n "$V" ] && ACC_MEM_GB=$(( V / 1024 ))
   fi
   INFER_MEM=${ACC_MEM_GB:-$MEM_GB}
@@ -979,6 +1189,14 @@ phase_agent() {
     progress agent skipped "非 Linux 环境或 BOX_AGENT_SKIP=1, 跳过 Agent 集成测试"
     return
   fi
+  # 非交互 SSH shell 的 PATH 常缺 ~/.local/bin (~/.profile 只在登录 shell 生效),
+  # 先把常见安装位置补进 PATH, 否则已装好的 openclaw 会被误判为"未安装"而重复安装。
+  # ~/.local/node/bin 必须在前: openclaw 的 shebang 是 `#!/usr/bin/env node`,
+  # node 不在 PATH 时 CLI 直接报 "env: 'node': No such file or directory" 而非"找不到命令"。
+  for PD in "$HOME/.local/node/bin" "$HOME/.local/bin" "$HOME/.npm-global/bin"; do
+    case ":$PATH:" in *":$PD:"*) ;; *) PATH="$PATH:$PD";; esac
+  done
+  hash -r 2>/dev/null
   OPENCLAW="${BOX_OPENCLAW:-$(command -v openclaw 2>/dev/null)}"
   OC_PORT="${BOX_OPENCLAW_PORT:-18789}"
   # E0: 未装 OpenClaw 时主动安装 (v1.12.0 双路: 先无 sudo 用户态安装, 失败再退官方 install.sh)
@@ -1044,7 +1262,10 @@ phase_agent() {
     return
   fi
   OC_VER=$(OC_TIMEOUT 10 "$OPENCLAW" --version 2>/dev/null | head -1)
-  OC_PROC=$(pgrep -fc "openclaw" 2>/dev/null || echo 0)
+  # pgrep -fc 会匹配到 pgrep 自身(pgrep -f openclaw 的 cmdline 含 "openclaw"),
+  # 且部分环境返回多行(如 "0\n0")导致整数比较报错 → 用 pgrep -f 排除自身后再计数
+  OC_PROC=$(pgrep -f "openclaw" 2>/dev/null | grep -v "^$$\$" | wc -l | tr -d ' ')
+  case "$OC_PROC" in ''|*[!0-9]*) OC_PROC=0 ;; esac
   local GW_OK=0
   # 网关端口探测: 通/进程存在 均视为已部署 (CLI 模式可能不需要常驻网关)
   if ss -tln 2>/dev/null | grep -q ":$OC_PORT " || [ "$OC_PROC" -gt 0 ]; then GW_OK=1; fi
